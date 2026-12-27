@@ -135,10 +135,11 @@ impl AccountsService {
         &self,
         telegram_user_id: i64,
         subscription_id: i64,
+        now: DateTime<Utc>,
     ) -> Result<(), ServiceError> {
         let deleted = self
             .store
-            .delete_subscription(telegram_user_id, subscription_id)
+            .delete_subscription(telegram_user_id, subscription_id, now)
             .await
             .map_err(ServiceError::Internal)?;
         if deleted {

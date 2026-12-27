@@ -108,7 +108,6 @@ struct RawResponse {
 /// addresses are checked again so that a public URL cannot redirect or resolve
 /// into a private network target.
 pub struct HttpFetcher {
-    client: reqwest::Client,
     cfg: FetchConfig,
     robots_cache: Mutex<HashMap<String, RobotsEntry>>,
     next_request_at: Mutex<HashMap<String, Instant>>,
@@ -127,17 +126,7 @@ impl HttpFetcher {
             ));
         }
 
-        let timeout = Duration::from_secs(cfg.timeout_seconds);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .connect_timeout(timeout.min(Duration::from_secs(10)))
-            .user_agent(cfg.user_agent.clone())
-            .build()
-            .map_err(|err| FetchError::Request(err.to_string()))?;
-
         Ok(Self {
-            client,
             cfg,
             robots_cache: Mutex::new(HashMap::new()),
             next_request_at: Mutex::new(HashMap::new()),
@@ -155,16 +144,15 @@ impl HttpFetcher {
 
             for hop in 0..=MAX_REDIRECTS {
                 validate_source_url_shape(&current)?;
-                self.validate_resolved_target(&current).await?;
                 if enforce_robots && !self.robots_allows(&current).await? {
                     return Err(FetchError::RobotsDisallowed {
                         url: current.to_string(),
                     });
                 }
+                let client = self.client_for(&current).await?;
                 self.throttle_domain(&current).await;
 
-                let response = self
-                    .client
+                let mut response = client
                     .get(current.clone())
                     .send()
                     .await
@@ -213,13 +201,7 @@ impl HttpFetcher {
                     }
                 }
 
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|err| FetchError::Request(err.to_string()))?;
-                if bytes.len() > max_bytes {
-                    return Err(FetchError::TooLarge);
-                }
+                let bytes = read_body_limited(&mut response, max_bytes).await?;
 
                 return Ok(RawResponse {
                     final_url: current,
@@ -324,36 +306,53 @@ impl HttpFetcher {
         }
     }
 
-    async fn validate_resolved_target(&self, url: &Url) -> Result<(), FetchError> {
+    /// Resolve the target once, validate every answer, and pin those addresses
+    /// into the reqwest client used for this hop. reqwest will not resolve the
+    /// hostname again, so DNS rebinding cannot redirect the actual connection.
+    /// System proxy environment variables are deliberately ignored: a proxy
+    /// would make the validated DNS result unrelated to the connected peer.
+    async fn client_for(&self, url: &Url) -> Result<reqwest::Client, FetchError> {
         validate_source_url_shape(url)?;
-        if self.cfg.allow_private_hosts {
-            return Ok(());
-        }
         let host = url
             .host_str()
             .ok_or_else(|| FetchError::InvalidUrl("URL has no host".to_owned()))?;
         let port = url
             .port_or_known_default()
             .ok_or_else(|| FetchError::InvalidUrl("URL has no port".to_owned()))?;
-        let addresses = tokio::net::lookup_host((host, port))
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
-            .map_err(|err| FetchError::DnsResolution(format!("{host}: {err}")))?;
-        let mut saw_address = false;
-        for address in addresses {
-            saw_address = true;
-            if !is_public_ip(address.ip()) {
+            .map_err(|err| FetchError::DnsResolution(format!("{host}: {err}")))?
+            .collect();
+        if addresses.is_empty() {
+            return Err(FetchError::DnsResolution(format!(
+                "{host} resolved to no addresses"
+            )));
+        }
+        if !self.cfg.allow_private_hosts {
+            for address in &addresses {
+                if is_public_ip(address.ip()) {
+                    continue;
+                }
                 return Err(FetchError::ForbiddenTarget(format!(
                     "{host} resolves to non-public address {}",
                     address.ip()
                 )));
             }
         }
-        if !saw_address {
-            return Err(FetchError::DnsResolution(format!(
-                "{host} resolved to no addresses"
-            )));
+
+        let timeout = Duration::from_secs(self.cfg.timeout_seconds);
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(10)))
+            .user_agent(self.cfg.user_agent.clone())
+            .no_proxy();
+        if let Some(url::Host::Domain(domain)) = url.host() {
+            builder = builder.resolve_to_addrs(domain, &addresses);
         }
-        Ok(())
+        builder
+            .build()
+            .map_err(|err| FetchError::Request(err.to_string()))
     }
 
     fn ensure_peer_allowed(&self, peer: SocketAddr) -> Result<(), FetchError> {
@@ -366,6 +365,24 @@ impl HttpFetcher {
             )))
         }
     }
+}
+
+async fn read_body_limited(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FetchError> {
+    let mut body = Vec::with_capacity(max_bytes.min(64 * 1024));
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| FetchError::Request(err.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(FetchError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[async_trait]
@@ -523,6 +540,46 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         return false;
     }
+    // Deprecated IPv4-compatible ::/96 and IPv4-translated
+    // ::ffff:0:0:0/96 forms can carry an embedded private IPv4 address in a
+    // representation that bypasses the mapped-address check above.
+    if segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && ((segments[4] == 0 && segments[5] == 0) || (segments[4] == 0xffff && segments[5] == 0))
+    {
+        return false;
+    }
+    // NAT64 well-known and local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48).
+    if segments[0] == 0x0064 && segments[1] == 0xff9b {
+        return false;
+    }
+    // 6to4 (2002::/16) and Teredo (2001::/32) embed IPv4 and are commonly
+    // reachable through transition gateways we cannot audit.
+    if segments[0] == 0x2002 {
+        return false;
+    }
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return false;
+    }
+    // Discard-only 100::/64.
+    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+        return false;
+    }
+    // Benchmarking 2001:2::/48 and ORCHID/ORCHIDv2 (2001:10::/28,
+    // 2001:20::/28).
+    if segments[0] == 0x2001
+        && (segments[1] == 0x0002
+            || (segments[1] & 0xfff0) == 0x0010
+            || (segments[1] & 0xfff0) == 0x0020)
+    {
+        return false;
+    }
+    // Documentation 3fff::/20.
+    if segments[0] == 0x3fff && (segments[1] & 0xf000) == 0 {
+        return false;
+    }
     true
 }
 
@@ -546,6 +603,17 @@ mod tests {
             "fe80::1",
             "fc00::1",
             "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "2001::1",
+            "100::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
+            "::7f00:1",
+            "::ffff:0:7f00:1",
         ] {
             assert!(
                 !is_public_ip(ip.parse().unwrap()),

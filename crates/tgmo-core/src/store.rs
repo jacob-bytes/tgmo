@@ -392,9 +392,17 @@ impl Store {
         let blocked_transition = health == "blocked" && previous_health != "blocked";
         let threshold_reached = alert_after_consecutive_failures > 0
             && consecutive_failures == alert_after_consecutive_failures as i32;
-        if alert_after_consecutive_failures > 0
-            && (blocked_transition || (threshold_reached && previous_health != "blocked"))
-        {
+        if alert_after_consecutive_failures > 0 && (blocked_transition || threshold_reached) {
+            // One alert per continuous failure streak. The last success
+            // timestamp does not change while failures continue, so it is a
+            // stable dedupe key even when health alternates between
+            // degraded and blocked. A later success starts a new streak.
+            let dedupe_key = format!(
+                "source_failure:{source_id}:{}",
+                last_success_at
+                    .map(|time| time.to_rfc3339())
+                    .unwrap_or_else(|| "never".to_owned())
+            );
             let message = format!(
                 "数据源连续失败\n商家：{merchant_name}\n数据源：#{source_id} {label}\n健康：{health}\n错误：{error_kind}\n连续失败：{consecutive_failures} 次\n最近成功：{}\n\n系统会继续按退避重试。使用 /admin sources 查看数据源状态。",
                 last_success_at
@@ -405,7 +413,7 @@ impl Store {
                 &mut tx,
                 alert_admin_chat_ids,
                 "source_failure",
-                None,
+                Some(&dedupe_key),
                 &message,
                 now,
             )
@@ -1111,6 +1119,7 @@ impl Store {
         enabled: bool,
         now: DateTime<Utc>,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             r#"
             UPDATE subscriptions
@@ -1122,24 +1131,50 @@ impl Store {
         .bind(telegram_user_id)
         .bind(enabled)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .context("updating subscription")?;
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let chat_id: i64 =
+            sqlx::query_scalar("SELECT dm_chat_id FROM users WHERE telegram_user_id = $1")
+                .bind(telegram_user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .context("reading subscription owner private chat")?;
+        cancel_unwanted_user_deliveries(&mut tx, chat_id, now).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn delete_subscription(
         &self,
         telegram_user_id: i64,
         subscription_id: i64,
+        now: DateTime<Utc>,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM subscriptions WHERE id = $1 AND user_id = $2")
             .bind(subscription_id)
             .bind(telegram_user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .context("deleting subscription")?;
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let chat_id: i64 =
+            sqlx::query_scalar("SELECT dm_chat_id FROM users WHERE telegram_user_id = $1")
+                .bind(telegram_user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .context("reading subscription owner private chat")?;
+        cancel_unwanted_user_deliveries(&mut tx, chat_id, now).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn list_subscriptions(&self, telegram_user_id: i64) -> Result<Vec<SubscriptionItem>> {
@@ -1561,6 +1596,7 @@ impl Store {
             tx.rollback().await?;
             return Ok(None);
         };
+        cancel_unwanted_channel_deliveries(&mut tx, channel_chat_id, now).await?;
         write_admin_audit(
             &mut tx,
             admin_user_id,
@@ -1823,6 +1859,141 @@ async fn insert_admin_alerts_tx(
         inserted += 1;
     }
     Ok(inserted)
+}
+
+/// Cancel pending private-chat deliveries that no longer match any enabled
+/// subscription of the destination user. This runs in the same transaction as
+/// the subscription mutation, so a later re-subscribe cannot revive an event
+/// that was already canceled. The union of all enabled subscriptions is
+/// preserved: a delivery stays pending while at least one subscription still
+/// covers it (for example, a paused offer subscription while a merchant
+/// subscription remains active).
+async fn cancel_unwanted_user_deliveries(
+    tx: &mut Transaction<'_, Postgres>,
+    chat_id: i64,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE deliveries d
+        SET status = 'canceled',
+            locked_until = NULL,
+            last_error_kind = 'subscription_inactive',
+            last_error_at = $2
+        FROM events e, offers o, merchants m
+        WHERE d.event_id = e.id
+          AND e.offer_id = o.id
+          AND o.merchant_id = m.id
+          AND d.status = 'pending'
+          AND d.destination_kind = 'user_dm'
+          AND d.destination_chat_id = $1
+          AND NOT (
+              m.enabled
+              AND o.active
+              AND EXISTS (
+                  SELECT 1
+                  FROM users u
+                  WHERE u.dm_chat_id = d.destination_chat_id
+                    AND u.dm_reachable
+                    AND EXISTS (
+                        SELECT 1
+                        FROM subscriptions s
+                        WHERE s.user_id = u.telegram_user_id
+                          AND s.enabled
+                          AND (
+                              s.merchant_id = o.merchant_id
+                              OR s.offer_id = o.id
+                              OR (
+                                  s.source_id IS NOT NULL
+                                  AND EXISTS (
+                                      SELECT 1
+                                      FROM source_offers so
+                                      JOIN sources src ON src.id = so.source_id
+                                      WHERE so.source_id = s.source_id
+                                        AND so.offer_id = o.id
+                                        AND so.visible
+                                        AND src.enabled
+                                        AND src.merchant_id = o.merchant_id
+                                  )
+                              )
+                          )
+                    )
+              )
+          )
+        "#,
+    )
+    .bind(chat_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .context("canceling deliveries whose subscriptions became inactive")?;
+    Ok(())
+}
+
+/// Cancel pending channel deliveries that no longer match an enabled binding
+/// for the channel. Called when a binding is removed, before commit, so that
+/// rebinding the channel cannot revive an old restock event.
+async fn cancel_unwanted_channel_deliveries(
+    tx: &mut Transaction<'_, Postgres>,
+    channel_chat_id: i64,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE deliveries d
+        SET status = 'canceled',
+            locked_until = NULL,
+            last_error_kind = 'subscription_inactive',
+            last_error_at = $2
+        FROM events e, offers o, merchants m
+        WHERE d.event_id = e.id
+          AND e.offer_id = o.id
+          AND o.merchant_id = m.id
+          AND d.status = 'pending'
+          AND d.destination_kind = 'channel'
+          AND d.destination_chat_id = $1
+          AND NOT (
+              m.enabled
+              AND o.active
+              AND EXISTS (
+                  SELECT 1
+                  FROM channels c
+                  WHERE c.telegram_chat_id = d.destination_chat_id
+                    AND c.enabled
+                    AND c.permission_ok
+                    AND EXISTS (
+                        SELECT 1
+                        FROM channel_subscriptions cs
+                        WHERE cs.channel_chat_id = c.telegram_chat_id
+                          AND cs.enabled
+                          AND (
+                              cs.merchant_id = o.merchant_id
+                              OR cs.offer_id = o.id
+                              OR (
+                                  cs.source_id IS NOT NULL
+                                  AND EXISTS (
+                                      SELECT 1
+                                      FROM source_offers so
+                                      JOIN sources src ON src.id = so.source_id
+                                      WHERE so.source_id = cs.source_id
+                                        AND so.offer_id = o.id
+                                        AND so.visible
+                                        AND src.enabled
+                                        AND src.merchant_id = o.merchant_id
+                                  )
+                              )
+                          )
+                    )
+              )
+          )
+        "#,
+    )
+    .bind(channel_chat_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .context("canceling deliveries whose channel binding became inactive")?;
+    Ok(())
 }
 
 fn format_utc(time: DateTime<Utc>) -> String {
@@ -2111,6 +2282,22 @@ impl Store {
         .execute(&mut *tx)
         .await
         .context("canceling other pending deliveries for unreachable destination")?;
+        sqlx::query(
+            r#"
+            UPDATE admin_alerts
+            SET status = 'canceled',
+                locked_until = NULL,
+                last_error_kind = 'destination_unreachable',
+                last_error_at = $2
+            WHERE recipient_chat_id = $1
+              AND status = 'pending'
+            "#,
+        )
+        .bind(chat_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .context("canceling pending administrator alerts for unreachable destination")?;
         tx.commit().await?;
         Ok(())
     }
@@ -2370,6 +2557,58 @@ impl Store {
         .execute(&self.pool)
         .await
         .context("marking administrator alert dead")?;
+        Ok(())
+    }
+
+    /// An alert recipient is eligible only while that private chat still
+    /// belongs to a reachable user who is present in the configured numeric
+    /// administrator IDs. Queued alerts are rechecked before every send.
+    pub async fn admin_alert_recipient_allowed(
+        &self,
+        recipient_chat_id: i64,
+        admin_user_ids: &[i64],
+    ) -> Result<bool> {
+        let allowed: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM users u
+                WHERE u.dm_chat_id = $1
+                  AND u.dm_reachable
+                  AND u.telegram_user_id = ANY($2)
+            )
+            "#,
+        )
+        .bind(recipient_chat_id)
+        .bind(admin_user_ids)
+        .fetch_one(&self.pool)
+        .await
+        .context("rechecking administrator alert recipient")?;
+        Ok(allowed)
+    }
+
+    pub async fn cancel_admin_alert(
+        &self,
+        alert_id: i64,
+        error_kind: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE admin_alerts
+            SET status = 'canceled',
+                locked_until = NULL,
+                last_error_kind = $2,
+                last_error_at = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(alert_id)
+        .bind(error_kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("canceling administrator alert")?;
         Ok(())
     }
 }

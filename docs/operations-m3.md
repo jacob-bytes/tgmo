@@ -115,6 +115,8 @@ server {
 
 `X-Telegram-Init-Data` 是持有者凭据。不要配置反向代理把该请求头写入访问日志或错误日志；如果怀疑泄露，应通过 BotFather 重置 Bot Token 并重启 Bot、Worker 和 Web。API 响应带 `Cache-Control: no-store`，反向代理也不应缓存 `/api/`。
 
+页面允许被本站和 Telegram 官方域名通过 iframe 嵌入：响应发送 CSP `frame-ancestors` 允许 `https://web.telegram.org`、`https://telegram.org` 及其子域和 `https://t.me` 及其子域，不再发送 `X-Frame-Options: DENY`。Telegram Web 正是在 iframe 中显示 Mini App；移除冲突响应头是兼容性要求，取舍记录在 [ADR 0009](adr/0009-telegram-web-iframe.md)。静态页面和资源发送 `Cache-Control: no-cache`，升级后浏览器会重新验证。
+
 ## 5. BotFather 配置
 
 BotFather 的 Mini App 和菜单按钮需要管理员手工配置，本仓库的 Bot 不会自动调用接口修改菜单。
@@ -174,14 +176,14 @@ Mini App 没有管理员操作。`/api/me` 的 `is_admin` 仅供显示或后续�
 | `PATCH /api/subscriptions/{id}` | 已注册 | 请求体 `{"enabled": true|false}`；只能修改当前用户自己的订阅；成功返回 204。 |
 | `DELETE /api/subscriptions/{id}` | 已注册 | 只能删除当前用户自己的订阅；成功返回 204，不删除用户资料。 |
 
-`target_kind` 也接受 `category` 作为 `source` 的别名。`target_id` 必须为正整数；目标必须已启用且属于当前用户可订阅的范围。列表只读取数据库，不触发抓取或 Telegram 调用。商品页链接只在用户主动点击时打开商家的 HTTP(S) 页面，并带有 `noopener noreferrer`。
+`target_kind` 也接受 `category` 作为 `source` 的别名。`target_id` 必须为正整数；目标必须已启用且属于当前用户可订阅的范围。列表只读取数据库，不触发抓取或 Telegram 调用。商品页链接只在用户主动点击时打开商家的 HTTP(S) 页面；在 Telegram 中优先调用 `WebApp.openLink`，普通浏览器回退到带 `noopener noreferrer` 的链接。
 
 ## 8. 界面与数据语义
 
 - 页面按“商家 → 品类 → 商品”浏览；商品卡片显示“有货/缺货/未知”、库存数量（若有）和最近确认时间。未知不会被显示为缺货。
 - 数据源健康不是 `healthy` 时，商品页会提示以下状态可能已过期；没有成功检查时也会明确提示。
 - “我的订阅”页支持暂停、恢复和取消；取消前使用 Telegram 原生确认框。订阅目标被停用或删除时显示不可用，不会假装仍在监控。
-- Bot 私信与 Mini App 操作同一个 `subscriptions` 表，没有订阅副本。暂停、取消或 `/delete_me` 后尚未发送的通知仍由 Worker 的发送前复核取消；Mini App 的取消订阅不等于删除资料。
+- Bot 私信与 Mini App 操作同一个 `subscriptions` 表，没有订阅副本。暂停、取消或 `/delete_me` 时，不再被任何启用订阅覆盖的待发送通知会在同一数据库事务中立即取消；重新订阅不会让旧事件复活。Worker 在限速等待之后、真正发送之前还会再次复核，作为第二道保护。Mini App 的取消订阅不等于删除资料。
 - Mini App 只提供现有库存状态和最近确认时间，不保证下单时仍有货，也不提供购买、加购物车或下单能力。
 - 页面在打开、导航和操作后查询 API，不会自动轮询刷新；需要最新状态时重新打开或切换页面。当前没有分页。
 
@@ -194,14 +196,24 @@ Mini App 没有管理员操作。`/api/me` 的 `is_admin` 仅供显示或后续�
 ```bash
 export DATABASE_URL=postgres://tgmo:change-me-please@127.0.0.1:5432/tgmo
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
 ```
 
-当前 62 项测试通过，另有 1 项默认 ignored 的实时站点 smoke test。M3 新增 5 项：
+当前 89 项测试通过，另有 1 项默认 ignored 的实时站点 smoke test。M3 初始切片包含：
 
 - 4 项 `telegram_auth` 单元测试：包含 `signature` 字段的正确签名、逐字段篡改、缺失 hash、重复字段、过期时间和未来时间。
 - 1 项 Mini App API 集成测试：无 header、错误 Token、过期 `initData` 返回 401；未注册用户的 `/api/me` 不创建用户且目录返回 403；已注册用户的目录、订阅新增/查询/暂停/删除、`/healthz`/`/readyz` 和 CSP 响应头。
+
+后续自检和加固补充了：
+
+- `initData` 的合成签名向量已全部改为虚构用户数据；新增缺失/非数字 `auth_date`、可选 `signature`、篡改 `signature`、未来时间边界、空 `first_name` 和非正用户 ID 测试。
+- Mini App API 的跨用户 PATCH/DELETE 返回 404 且数据不变、重复 POST 幂等、`category` 别名、未知/停用目标、API `no-store`、静态资源 `no-cache`、数据库关闭后 `/readyz` 503。
+- 响应头回归测试断言允许 Telegram Web iframe、不再发送 `X-Frame-Options`；静态页面和资源使用 `no-cache`。
+- 发送链路新增或更新测试覆盖：无效 Token 不消耗尝试次数、不退化为死信；管理员屏蔽后取消其余告警并标记不可达；发送前重新确认管理员仍有效；暂停/删除/解绑立即取消且重新订阅/重新绑定不能复活旧投递；多订阅并集保留；限速等待期间暂停仍能阻止发送；429 同时冷却其他目的地；重试计划包含响应完成时间和有界抖动。
+- 抓取器新增宿主名解析到回环地址时在连接前拒绝、以及 chunked 响应超过上限时边读边失败、不等待整个响应体的测试；IPv6 分类补充 NAT64、6to4、Teredo、IPv4-compatible、基准测试、ORCHID 和文档地址等特殊范围。
+- WHMCS 适配器新增标准 `cart.php?...pid=` 链接、`product_id`、`data-product-id`、缺少稳定 ID 的脚本链接不合并、文本库存标签测试；消息渲染新增超长/高转义文本和超长 URL 的最终长度上限测试。
+- Bot 交互回复的进程级限速器新增同 Chat 间隔测试；消息渲染测试同时验证 HTML 标签闭合。
 
 本次实现还用真实本地 HTTP 进程做了手工冒烟：使用合成测试 Token、独立 PostgreSQL 数据库和签名测试数据验证了健康检查、静态资源、安全响应头、`/api/me`、目录、未注册 403、订阅全生命周期和 204 响应。随后用无头 Chrome 和 Telegram SDK 测试桩走通了商家、品类、商品浏览，订阅、暂停、取消，未注册提示页，返回导航，390px 和 320px 宽度及深色主题；测试中没有页面异常、控制台错误或横向溢出。该浏览器测试使用注入的测试 `initData`，不是真实 Telegram 客户端。
 

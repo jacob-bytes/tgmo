@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
             if config.admin_user_ids.is_empty() {
                 tracing::warn!("TGMO_ADMIN_IDS is empty; no administrator can use /admin");
             }
-            bot::run(accounts).await?;
+            bot::run(accounts, &config.notifier).await?;
         }
         Command::Worker => {
             worker::run(store, config).await?;

@@ -58,13 +58,13 @@ curl -fsSL https://github.com/jacob-bytes/tgmo/releases/latest/download/install.
 sudo bash /tmp/tgmo-install.sh
 ```
 
-脚本会下载并校验 `SHA256SUMS`，创建 `tgmo` 用户，安装二进制和 systemd 单元。首次运行且 `/etc/tgmo/tgmo.env` 不存在时，它会从终端读取 Bot Token、至少一个管理员数字 Telegram 用户 ID 和 `DATABASE_URL`，写入权限为 `0600` 的 env 文件；已有 env 文件不会被覆盖。随后脚本停止已有 TGMO 服务，安装新二进制、重启迁移服务，并在迁移成功后启动 Bot 与 Worker。
+脚本会下载并校验 `SHA256SUMS`，创建 `tgmo` 用户，安装二进制和 systemd 单元。首次运行且 `/etc/tgmo/tgmo.env` 不存在时，它会从终端读取 Bot Token、管理员数字 Telegram 用户 ID 列表和 `DATABASE_URL`，写入权限为 `0600` 的 env 文件；管理员列表可以留空，但此时 `/admin` 命令和频道管理不可用。已有 env 文件不会被覆盖；如果其所有者或权限不是 `root:root`、`0600`，脚本会收紧权限。随后脚本停止已有 TGMO 服务，安装新二进制、重启迁移服务，并在迁移成功后启动 Bot 与 Worker。
 
 可选参数：
 
 ```bash
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
-sudo bash /tmp/tgmo-install.sh --version v0.1.0   # 替换为实际 tag
+sudo bash /tmp/tgmo-install.sh --version v0.1.1   # 替换为实际 tag
 ```
 
 - `--with-web`：启用 `tgmo-web.service`。还需要 HTTPS 反向代理和 BotFather 配置，见 [operations-m3.md](operations-m3.md)。
@@ -130,7 +130,7 @@ sudo install -m 0600 .env.example /etc/tgmo/tgmo.env
 sudoedit /etc/tgmo/tgmo.env
 ```
 
-至少替换 `TELEGRAM_BOT_TOKEN`、`TGMO_ADMIN_IDS` 和 `DATABASE_URL`。`.env.example` 中的管理员 ID 故意使用非数字占位符，不替换会让配置解析失败，而不会把示例 ID 当成真实管理员。`/etc/tgmo/tgmo.env` 由 systemd 以 root 读取后注入进程，建议保持 `root:root` 和 `0600`；不要把它放进仓库或允许普通用户读取。`EnvironmentFile` 只接受 `KEY=value` 赋值，不要写 `export`，也不要依赖 shell 的变量展开或命令替换。
+替换 `TELEGRAM_BOT_TOKEN` 和 `DATABASE_URL`，并把 `TGMO_ADMIN_IDS` 改成实际的数字 Telegram 用户 ID 列表；如果确定不需要管理员，可以把它设为空。`.env.example` 中的管理员 ID 故意使用非数字占位符，不替换会让配置解析失败，而不会把示例 ID 当成真实管理员。`/etc/tgmo/tgmo.env` 由 systemd 以 root 读取后注入进程，必须保持 `root:root` 和 `0600`；不要把它放进仓库或允许普通用户读取。`EnvironmentFile` 只接受 `KEY=value` 赋值，不要写 `export`，也不要依赖 shell 的变量展开或命令替换。
 
 `/var/lib/tgmo` 由单元里的 `StateDirectory=tgmo` 自动创建并归 `tgmo` 所有，不需要手工存放配置。
 
@@ -175,7 +175,7 @@ M1 只需要一个 `tgmo-bot` 和一个 `tgmo-worker`。不要在 systemd 之外
 
 ```bash
 cp .env.example .env
-# 编辑 .env：至少替换 TELEGRAM_BOT_TOKEN、TGMO_ADMIN_IDS 和 DATABASE_URL
+# 编辑 .env：替换 TELEGRAM_BOT_TOKEN 和 DATABASE_URL，并把 TGMO_ADMIN_IDS 改为实际管理员 ID 或空
 cargo run -p tgmo -- migrate
 ```
 
@@ -264,11 +264,11 @@ systemd 从 `/etc/tgmo/tgmo.env` 读取这些变量；本地 Cargo 从项目根�
 ```bash
 export DATABASE_URL=postgres://tgmo:change-me-please@127.0.0.1:5432/tgmo
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
 ```
 
-M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 Mini App 切片，共 62 项测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、退订复核、队列取代、租约恢复、Telegram `initData` 校验和 Mini App API 等路径。
+M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 Mini App 切片，共 89 项测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、立即退订取消、队列取代、租约恢复、Telegram `initData` 校验、Mini App API、Bot 回复限速和消息长度边界等路径。
 
 真实站点 smoke test（会产生一次公网请求并遵守 robots.txt）：
 

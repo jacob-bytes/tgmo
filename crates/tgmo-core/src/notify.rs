@@ -6,6 +6,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rand::Rng;
 use thiserror::Error;
 use tokio::time::Instant;
 use url::Url;
@@ -14,6 +15,9 @@ use crate::{
     config::NotifierConfig,
     store::{DeliveryJob, Store},
 };
+
+/// Upper bound for random additional delay on retries and rate-limit penalties.
+const RETRY_JITTER_MAX_MS: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendError {
@@ -26,6 +30,9 @@ pub enum SendError {
     Blocked(String),
     /// A permanent error such as an invalid request.
     Permanent(String),
+    /// Telegram rejected the Bot credentials. This is a configuration failure,
+    /// not a reason to dead-letter queued work.
+    Auth(String),
 }
 
 #[async_trait]
@@ -58,6 +65,10 @@ pub enum DeliveryOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertOutcome {
     Idle,
+    Canceled {
+        alert_id: i64,
+        reason: &'static str,
+    },
     Sent {
         alert_id: i64,
         message_id: i64,
@@ -77,6 +88,8 @@ pub enum AlertOutcome {
 pub enum DeliveryError {
     #[error("database operation failed: {0}")]
     Database(#[from] anyhow::Error),
+    #[error("Telegram Bot authentication failed: {0}")]
+    Authentication(String),
 }
 
 pub struct DeliveryWorker {
@@ -117,6 +130,7 @@ impl DeliveryWorker {
         &mut self,
         now: DateTime<Utc>,
     ) -> Result<DeliveryOutcome, DeliveryError> {
+        let started = Instant::now();
         let Some(job) = self
             .store
             .claim_due_delivery(now, self.config.lease_seconds)
@@ -126,11 +140,7 @@ impl DeliveryWorker {
             return Ok(DeliveryOutcome::Idle);
         };
 
-        if self.config.max_delivery_age_seconds > 0
-            && now.signed_duration_since(job.occurred_at)
-                > ChronoDuration::seconds(self.config.max_delivery_age_seconds as i64)
-        {
-            let reason = "stale_event";
+        if let Some(reason) = self.unwanted_reason(&job, now).await? {
             self.store
                 .mark_delivery_canceled(job.delivery_id, reason, now)
                 .await
@@ -141,31 +151,30 @@ impl DeliveryWorker {
             });
         }
 
-        if !self
-            .store
-            .delivery_still_wanted(job.delivery_id)
-            .await
-            .map_err(DeliveryError::Database)?
-        {
+        self.limiter.wait(job.chat_id).await;
+        // Recheck after waiting: a pause, deletion, unbind, or a newer restock
+        // may have committed while this worker was waiting for its send slot.
+        let checked_at = completion_time(now, started);
+        if let Some(reason) = self.unwanted_reason(&job, checked_at).await? {
             self.store
-                .mark_delivery_canceled(job.delivery_id, "subscription_inactive", now)
+                .mark_delivery_canceled(job.delivery_id, reason, checked_at)
                 .await
                 .map_err(DeliveryError::Database)?;
             return Ok(DeliveryOutcome::Canceled {
                 delivery_id: job.delivery_id,
-                reason: "subscription_inactive",
+                reason,
             });
         }
 
-        self.limiter.wait(job.chat_id).await;
         let message = render_restock_message(&job);
         let attempts_after = job.attempts.saturating_add(1);
         let max_attempts = self.config.max_attempts.max(1) as i32;
 
         match self.sender.send_html(job.chat_id, &message).await {
             Ok(message_id) => {
+                let completed_at = completion_time(now, started);
                 self.store
-                    .mark_delivery_sent(job.delivery_id, message_id, now)
+                    .mark_delivery_sent(job.delivery_id, message_id, completed_at)
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(DeliveryOutcome::Sent {
@@ -174,31 +183,33 @@ impl DeliveryWorker {
                 })
             }
             Err(SendError::Blocked(_reason)) => {
+                let completed_at = completion_time(now, started);
                 let error_kind = if job.destination_kind == "channel" {
                     self.store
                         .mark_channel_unavailable(
                             job.chat_id,
                             "channel_unavailable",
-                            now,
+                            completed_at,
                             &self.admin_user_ids,
                         )
                         .await
                         .map_err(DeliveryError::Database)?;
                     self.store
-                        .mark_delivery_dead(job.delivery_id, "channel_unavailable", now)
+                        .mark_delivery_dead(job.delivery_id, "channel_unavailable", completed_at)
                         .await
                         .map_err(DeliveryError::Database)?;
                     "channel_unavailable"
                 } else {
                     self.store
-                        .mark_delivery_dead(job.delivery_id, "bot_blocked", now)
+                        .mark_delivery_dead(job.delivery_id, "bot_blocked", completed_at)
                         .await
                         .map_err(DeliveryError::Database)?;
                     self.store
-                        .mark_user_unreachable(job.chat_id, now)
+                        .mark_user_unreachable(job.chat_id, completed_at)
                         .await
                         .map_err(DeliveryError::Database)?;
-                    self.notify_dead_delivery(&job, "bot_blocked", now).await?;
+                    self.notify_dead_delivery(&job, "bot_blocked", completed_at)
+                        .await?;
                     "bot_blocked"
                 };
                 Ok(DeliveryOutcome::Dead {
@@ -208,33 +219,42 @@ impl DeliveryWorker {
             }
             Err(SendError::Permanent(_reason)) => {
                 let error_kind = "permanent_send_error";
+                let completed_at = completion_time(now, started);
                 self.store
-                    .mark_delivery_dead(job.delivery_id, error_kind, now)
+                    .mark_delivery_dead(job.delivery_id, error_kind, completed_at)
                     .await
                     .map_err(DeliveryError::Database)?;
-                self.notify_dead_delivery(&job, error_kind, now).await?;
+                self.notify_dead_delivery(&job, error_kind, completed_at)
+                    .await?;
                 Ok(DeliveryOutcome::Dead {
                     delivery_id: job.delivery_id,
                     error_kind,
                 })
             }
+            Err(SendError::Auth(reason)) => Err(DeliveryError::Authentication(reason)),
             Err(SendError::RetryAfter { seconds }) => {
                 let error_kind = "rate_limited";
+                let completed_at = completion_time(now, started);
+                let delay = retry_after_delay(seconds);
+                self.limiter.penalize(
+                    job.chat_id,
+                    delay.to_std().unwrap_or(Duration::from_secs(1)),
+                );
                 if attempts_after >= max_attempts {
                     self.store
-                        .mark_delivery_dead(job.delivery_id, error_kind, now)
+                        .mark_delivery_dead(job.delivery_id, error_kind, completed_at)
                         .await
                         .map_err(DeliveryError::Database)?;
-                    self.notify_dead_delivery(&job, error_kind, now).await?;
+                    self.notify_dead_delivery(&job, error_kind, completed_at)
+                        .await?;
                     return Ok(DeliveryOutcome::Dead {
                         delivery_id: job.delivery_id,
                         error_kind,
                     });
                 }
-                let delay = seconds.clamp(1, 86_400) as i64;
-                let next_attempt_at = now + ChronoDuration::seconds(delay);
+                let next_attempt_at = completed_at + delay;
                 self.store
-                    .mark_delivery_retry(job.delivery_id, error_kind, next_attempt_at, now)
+                    .mark_delivery_retry(job.delivery_id, error_kind, next_attempt_at, completed_at)
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(DeliveryOutcome::RetryScheduled {
@@ -245,12 +265,14 @@ impl DeliveryWorker {
             }
             Err(SendError::Retryable(_reason)) => {
                 let error_kind = "send_failed";
+                let completed_at = completion_time(now, started);
                 if attempts_after >= max_attempts {
                     self.store
-                        .mark_delivery_dead(job.delivery_id, error_kind, now)
+                        .mark_delivery_dead(job.delivery_id, error_kind, completed_at)
                         .await
                         .map_err(DeliveryError::Database)?;
-                    self.notify_dead_delivery(&job, error_kind, now).await?;
+                    self.notify_dead_delivery(&job, error_kind, completed_at)
+                        .await?;
                     return Ok(DeliveryOutcome::Dead {
                         delivery_id: job.delivery_id,
                         error_kind,
@@ -258,10 +280,10 @@ impl DeliveryWorker {
                 }
                 let base = self.config.retry_base_seconds.max(1) as i64;
                 let exponent = u32::try_from(job.attempts.clamp(0, 10)).unwrap_or(0);
-                let delay = base.saturating_mul(1i64 << exponent).min(600);
-                let next_attempt_at = now + ChronoDuration::seconds(delay);
+                let delay = retry_backoff_delay(base.saturating_mul(1i64 << exponent).min(600));
+                let next_attempt_at = completed_at + delay;
                 self.store
-                    .mark_delivery_retry(job.delivery_id, error_kind, next_attempt_at, now)
+                    .mark_delivery_retry(job.delivery_id, error_kind, next_attempt_at, completed_at)
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(DeliveryOutcome::RetryScheduled {
@@ -271,6 +293,43 @@ impl DeliveryWorker {
                 })
             }
         }
+    }
+
+    async fn unwanted_reason(
+        &self,
+        job: &DeliveryJob,
+        at: DateTime<Utc>,
+    ) -> Result<Option<&'static str>, DeliveryError> {
+        if self.config.max_delivery_age_seconds > 0
+            && at.signed_duration_since(job.occurred_at)
+                > ChronoDuration::seconds(self.config.max_delivery_age_seconds as i64)
+        {
+            return Ok(Some("stale_event"));
+        }
+        if !self
+            .store
+            .delivery_still_wanted(job.delivery_id)
+            .await
+            .map_err(DeliveryError::Database)?
+        {
+            return Ok(Some("subscription_inactive"));
+        }
+        Ok(None)
+    }
+
+    async fn admin_recipient_unavailable_reason(
+        &self,
+        recipient_chat_id: i64,
+    ) -> Result<Option<&'static str>, DeliveryError> {
+        if self.admin_user_ids.is_empty() {
+            return Ok(Some("recipient_not_admin"));
+        }
+        let allowed = self
+            .store
+            .admin_alert_recipient_allowed(recipient_chat_id, &self.admin_user_ids)
+            .await
+            .map_err(DeliveryError::Database)?;
+        Ok((!allowed).then_some("recipient_not_admin"))
     }
 
     async fn notify_dead_delivery(
@@ -293,6 +352,7 @@ impl DeliveryWorker {
         &mut self,
         now: DateTime<Utc>,
     ) -> Result<AlertOutcome, DeliveryError> {
+        let started = Instant::now();
         let Some(alert) = self
             .store
             .claim_due_admin_alert(now, self.config.lease_seconds)
@@ -302,15 +362,47 @@ impl DeliveryWorker {
             return Ok(AlertOutcome::Idle);
         };
 
+        if let Some(reason) = self
+            .admin_recipient_unavailable_reason(alert.recipient_chat_id)
+            .await?
+        {
+            self.store
+                .cancel_admin_alert(alert.alert_id, reason, now)
+                .await
+                .map_err(DeliveryError::Database)?;
+            return Ok(AlertOutcome::Canceled {
+                alert_id: alert.alert_id,
+                reason,
+            });
+        }
+
         self.limiter.wait(alert.recipient_chat_id).await;
+        // The admin may have sent /delete_me or been removed from the
+        // configured admin IDs between enqueueing and the actual send.
+        let checked_at = completion_time(now, started);
+        if let Some(reason) = self
+            .admin_recipient_unavailable_reason(alert.recipient_chat_id)
+            .await?
+        {
+            self.store
+                .cancel_admin_alert(alert.alert_id, reason, checked_at)
+                .await
+                .map_err(DeliveryError::Database)?;
+            return Ok(AlertOutcome::Canceled {
+                alert_id: alert.alert_id,
+                reason,
+            });
+        }
+
         let html = render_admin_alert(&alert.message);
         let attempts_after = alert.attempts.saturating_add(1);
         let max_attempts = self.config.max_attempts.max(1) as i32;
 
         match self.sender.send_html(alert.recipient_chat_id, &html).await {
             Ok(message_id) => {
+                let completed_at = completion_time(now, started);
                 self.store
-                    .mark_admin_alert_sent(alert.alert_id, message_id, now)
+                    .mark_admin_alert_sent(alert.alert_id, message_id, completed_at)
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(AlertOutcome::Sent {
@@ -320,8 +412,13 @@ impl DeliveryWorker {
             }
             Err(SendError::Blocked(_)) => {
                 let error_kind = "admin_unreachable";
+                let completed_at = completion_time(now, started);
                 self.store
-                    .mark_admin_alert_dead(alert.alert_id, error_kind, now)
+                    .mark_user_unreachable(alert.recipient_chat_id, completed_at)
+                    .await
+                    .map_err(DeliveryError::Database)?;
+                self.store
+                    .mark_admin_alert_dead(alert.alert_id, error_kind, completed_at)
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(AlertOutcome::Dead {
@@ -331,8 +428,9 @@ impl DeliveryWorker {
             }
             Err(SendError::Permanent(_)) => {
                 let error_kind = "permanent_send_error";
+                let completed_at = completion_time(now, started);
                 self.store
-                    .mark_admin_alert_dead(alert.alert_id, error_kind, now)
+                    .mark_admin_alert_dead(alert.alert_id, error_kind, completed_at)
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(AlertOutcome::Dead {
@@ -340,11 +438,18 @@ impl DeliveryWorker {
                     error_kind,
                 })
             }
+            Err(SendError::Auth(reason)) => Err(DeliveryError::Authentication(reason)),
             Err(SendError::RetryAfter { seconds }) => {
                 let error_kind = "rate_limited";
+                let completed_at = completion_time(now, started);
+                let delay = retry_after_delay(seconds);
+                self.limiter.penalize(
+                    alert.recipient_chat_id,
+                    delay.to_std().unwrap_or(Duration::from_secs(1)),
+                );
                 if attempts_after >= max_attempts {
                     self.store
-                        .mark_admin_alert_dead(alert.alert_id, error_kind, now)
+                        .mark_admin_alert_dead(alert.alert_id, error_kind, completed_at)
                         .await
                         .map_err(DeliveryError::Database)?;
                     return Ok(AlertOutcome::Dead {
@@ -352,10 +457,14 @@ impl DeliveryWorker {
                         error_kind,
                     });
                 }
-                let next_attempt_at =
-                    now + ChronoDuration::seconds(seconds.clamp(1, 86_400) as i64);
+                let next_attempt_at = completed_at + delay;
                 self.store
-                    .mark_admin_alert_retry(alert.alert_id, error_kind, next_attempt_at, now)
+                    .mark_admin_alert_retry(
+                        alert.alert_id,
+                        error_kind,
+                        next_attempt_at,
+                        completed_at,
+                    )
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(AlertOutcome::RetryScheduled {
@@ -366,9 +475,10 @@ impl DeliveryWorker {
             }
             Err(SendError::Retryable(_)) => {
                 let error_kind = "send_failed";
+                let completed_at = completion_time(now, started);
                 if attempts_after >= max_attempts {
                     self.store
-                        .mark_admin_alert_dead(alert.alert_id, error_kind, now)
+                        .mark_admin_alert_dead(alert.alert_id, error_kind, completed_at)
                         .await
                         .map_err(DeliveryError::Database)?;
                     return Ok(AlertOutcome::Dead {
@@ -378,10 +488,15 @@ impl DeliveryWorker {
                 }
                 let base = self.config.retry_base_seconds.max(1) as i64;
                 let exponent = u32::try_from(alert.attempts.clamp(0, 10)).unwrap_or(0);
-                let delay = base.saturating_mul(1i64 << exponent).min(600);
-                let next_attempt_at = now + ChronoDuration::seconds(delay);
+                let delay = retry_backoff_delay(base.saturating_mul(1i64 << exponent).min(600));
+                let next_attempt_at = completed_at + delay;
                 self.store
-                    .mark_admin_alert_retry(alert.alert_id, error_kind, next_attempt_at, now)
+                    .mark_admin_alert_retry(
+                        alert.alert_id,
+                        error_kind,
+                        next_attempt_at,
+                        completed_at,
+                    )
                     .await
                     .map_err(DeliveryError::Database)?;
                 Ok(AlertOutcome::RetryScheduled {
@@ -394,35 +509,42 @@ impl DeliveryWorker {
     }
 }
 
-struct SendRateLimiter {
+/// Shared global and per-chat pacing gate for Telegram sends. It is used by
+/// the persistent notifier and by the Bot's interactive replies.
+pub struct SendRateLimiter {
     global_interval: Duration,
     per_chat_interval: Duration,
-    last_global: Option<Instant>,
-    per_chat: HashMap<i64, Instant>,
+    next_global: Option<Instant>,
+    next_chat: HashMap<i64, Instant>,
+    blocked_global_until: Option<Instant>,
+    blocked_chat_until: HashMap<i64, Instant>,
 }
 
 impl SendRateLimiter {
-    fn new(global_interval: Duration, per_chat_interval: Duration) -> Self {
+    pub fn new(global_interval: Duration, per_chat_interval: Duration) -> Self {
         Self {
             global_interval,
             per_chat_interval,
-            last_global: None,
-            per_chat: HashMap::new(),
+            next_global: None,
+            next_chat: HashMap::new(),
+            blocked_global_until: None,
+            blocked_chat_until: HashMap::new(),
         }
     }
 
-    async fn wait(&mut self, chat_id: i64) {
+    pub async fn wait(&mut self, chat_id: i64) {
         loop {
             let now = Instant::now();
             let global_ready = self
-                .last_global
-                .map(|last| last + self.global_interval)
-                .unwrap_or(now);
-            let chat_ready = self
-                .per_chat
-                .get(&chat_id)
-                .map(|last| *last + self.per_chat_interval)
-                .unwrap_or(now);
+                .next_global
+                .unwrap_or(now)
+                .max(self.blocked_global_until.unwrap_or(now));
+            let chat_ready = self.next_chat.get(&chat_id).copied().unwrap_or(now).max(
+                self.blocked_chat_until
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or(now),
+            );
             let ready_at = global_ready.max(chat_ready);
             if ready_at <= now {
                 break;
@@ -430,21 +552,65 @@ impl SendRateLimiter {
             tokio::time::sleep_until(ready_at).await;
         }
         let now = Instant::now();
-        self.last_global = Some(now);
-        self.per_chat.insert(chat_id, now);
+        self.next_global = Some(now + jittered_interval(self.global_interval));
+        self.next_chat
+            .insert(chat_id, now + jittered_interval(self.per_chat_interval));
     }
+
+    /// A 429 applies to the destination; in a single-token deployment it is
+    /// safest to also pause the global send loop until the advertised delay
+    /// (plus jitter) has elapsed.
+    pub fn penalize(&mut self, chat_id: i64, delay: Duration) {
+        let until = Instant::now() + delay;
+        self.blocked_global_until = Some(
+            self.blocked_global_until
+                .map(|current| current.max(until))
+                .unwrap_or(until),
+        );
+        self.blocked_chat_until
+            .entry(chat_id)
+            .and_modify(|current| *current = (*current).max(until))
+            .or_insert(until);
+    }
+}
+
+fn completion_time(now: DateTime<Utc>, started: Instant) -> DateTime<Utc> {
+    now + ChronoDuration::from_std(started.elapsed()).unwrap_or_default()
+}
+
+fn retry_jitter() -> ChronoDuration {
+    ChronoDuration::milliseconds(
+        rand::rng().random_range(0..=i64::try_from(RETRY_JITTER_MAX_MS).unwrap_or(0)),
+    )
+}
+
+fn retry_after_delay(seconds: u64) -> ChronoDuration {
+    ChronoDuration::seconds(seconds.clamp(1, 86_400) as i64) + retry_jitter()
+}
+
+fn retry_backoff_delay(seconds: i64) -> ChronoDuration {
+    ChronoDuration::seconds(seconds.max(0)) + retry_jitter()
+}
+
+fn jittered_interval(interval: Duration) -> Duration {
+    let millis = interval.as_millis();
+    if millis < 10 {
+        return interval;
+    }
+    let max = u64::try_from(millis / 10).unwrap_or(0);
+    interval + Duration::from_millis(rand::rng().random_range(0..=max))
 }
 
 /// Render a restock notification as Telegram-safe HTML. Merchant content is
 /// clipped and escaped; only HTTP(S) links become anchors.
 pub fn render_restock_message(job: &DeliveryJob) -> String {
-    let merchant = escape_html(&clip(&job.merchant_name, 200));
-    let offer = escape_html(&clip(&job.offer_name, 300));
+    let merchant = clip_for_html(&job.merchant_name, 200, 600);
+    let offer = clip_for_html(&job.offer_name, 300, 1_200);
     let price = job
         .attributes
         .get("price_text")
         .and_then(|value| value.as_str())
-        .map(|price| escape_html(&clip(price, 80)));
+        .map(|price| clip_for_html(price, 80, 240));
     let time = job.occurred_at.format("%Y-%m-%d %H:%M UTC");
 
     let mut message = format!("<b>补货通知</b>\n<b>{merchant}</b>\n{offer}\n");
@@ -455,40 +621,74 @@ pub fn render_restock_message(job: &DeliveryJob) -> String {
 
     if let Ok(url) = Url::parse(&job.offer_url) {
         if matches!(url.scheme(), "http" | "https") {
-            message.push_str(&format!(
-                "<a href=\"{}\">查看商品</a>\n",
-                escape_html(url.as_str())
-            ));
+            // Do not emit a truncated or over-budget href: a broken link is
+            // worse than an explicit omission.
+            if let Some(href) = bounded_escape(url.as_str(), 1_200) {
+                message.push_str(&format!("<a href=\"{href}\">查看商品</a>\n"));
+            } else {
+                message.push_str("商品链接过长，已省略；请在商家页面查看。\n");
+            }
         }
     }
     message.push_str("监控只反映轮询时页面信息，不保证下单时仍有货。");
+    debug_assert!(
+        message.encode_utf16().count() <= 4_096,
+        "rendered restock message exceeds Telegram's length limit"
+    );
     message
-}
-
-fn clip(value: &str, max_chars: usize) -> String {
-    value.chars().take(max_chars).collect()
 }
 
 pub fn render_admin_alert(plain_message: &str) -> String {
     format!(
         "<b>TGMO 管理员告警</b>\n{}",
-        escape_html(&clip(plain_message, 3_500))
+        clip_for_html(plain_message, 3_500, 3_800)
     )
+}
+
+fn clip_for_html(value: &str, max_chars: usize, max_escaped_utf16: usize) -> String {
+    let mut escaped = String::new();
+    let mut used_utf16 = 0usize;
+    for (plain_chars, character) in value.chars().enumerate() {
+        if plain_chars >= max_chars {
+            break;
+        }
+        let mut encoded = String::new();
+        push_escaped(&mut encoded, character);
+        let units = encoded.encode_utf16().count();
+        if used_utf16.saturating_add(units) > max_escaped_utf16 {
+            break;
+        }
+        escaped.push_str(&encoded);
+        used_utf16 += units;
+    }
+    escaped
+}
+
+fn bounded_escape(value: &str, max_escaped_utf16: usize) -> Option<String> {
+    if value.chars().count() > max_escaped_utf16 {
+        return None;
+    }
+    let escaped = escape_html(value);
+    (escaped.encode_utf16().count() <= max_escaped_utf16).then_some(escaped)
 }
 
 fn escape_html(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            other => escaped.push(other),
-        }
+        push_escaped(&mut escaped, character);
     }
     escaped
+}
+
+fn push_escaped(escaped: &mut String, character: char) {
+    match character {
+        '&' => escaped.push_str("&amp;"),
+        '<' => escaped.push_str("&lt;"),
+        '>' => escaped.push_str("&gt;"),
+        '"' => escaped.push_str("&quot;"),
+        '\'' => escaped.push_str("&#39;"),
+        other => escaped.push(other),
+    }
 }
 
 #[cfg(test)]
@@ -533,5 +733,35 @@ mod tests {
         let message = render_restock_message(&job);
         assert!(!message.contains("javascript:"));
         assert!(!message.contains("<a href="));
+    }
+
+    #[test]
+    fn rendered_restock_message_is_bounded_and_keeps_html_well_formed() {
+        let mut job = job();
+        job.merchant_name = "&".repeat(5_000);
+        job.offer_name = "\"".repeat(5_000);
+        job.offer_url = format!("https://merchant.example/{}", "a".repeat(5_000));
+        job.attributes = json!({"price_text": "'".repeat(5_000)});
+        let message = render_restock_message(&job);
+        assert!(message.encode_utf16().count() <= 4_096);
+        assert!(message.contains("商品链接过长，已省略"));
+        assert_eq!(
+            message.matches("<b>").count(),
+            message.matches("</b>").count()
+        );
+        assert!(!message.contains("<a href="));
+        assert!(!message.contains("&am\n"));
+        assert!(!message.contains("&quo "));
+        // Escaped fragments end on a complete entity, never mid-entity.
+        assert!(message.ends_with("不保证下单时仍有货。"));
+    }
+
+    #[test]
+    fn rendered_admin_alert_is_bounded_after_escaping() {
+        let message = render_admin_alert(&"<&\"'".repeat(5_000));
+        assert!(message.encode_utf16().count() <= 4_096);
+        assert!(message.starts_with("<b>TGMO 管理员告警</b>\n"));
+        assert!(message.contains("&lt;&amp;&quot;&#39;"));
+        assert!(!message.contains("<&"));
     }
 }

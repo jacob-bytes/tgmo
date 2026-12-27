@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     error::Error,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -14,9 +14,12 @@ use teloxide::{
 };
 use tgmo_core::{
     accounts::{AccountsService, ServiceError},
+    config::NotifierConfig,
     domain::SubscriptionTarget,
+    notify::SendRateLimiter,
     store::{OfferOption, SubscriptionItem},
 };
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::verifier::TeloxideChannelVerifier;
 
@@ -62,8 +65,49 @@ const ADMIN_HELP: &str = "\
 
 struct AppState {
     accounts: AccountsService,
+    bot_username: Option<String>,
     message_gate: UpdateRateGate,
     callback_gate: UpdateRateGate,
+}
+
+/// Bot command and callback replies are interactive, so they keep their own
+/// process-wide pacing gate rather than entering the persistent notification
+/// queue. The gate bounds concurrent Telegram requests and applies the same
+/// global + per-chat intervals as the notifier.
+static BOT_SEND_GATE: OnceLock<Arc<BotSendGate>> = OnceLock::new();
+
+struct BotSendGate {
+    limiter: AsyncMutex<SendRateLimiter>,
+    concurrency: Arc<Semaphore>,
+}
+
+impl BotSendGate {
+    fn new(config: &NotifierConfig) -> Arc<Self> {
+        Arc::new(Self {
+            limiter: AsyncMutex::new(SendRateLimiter::new(
+                Duration::from_millis(config.min_interval_ms),
+                Duration::from_millis(config.per_chat_interval_ms),
+            )),
+            concurrency: Arc::new(Semaphore::new(4)),
+        })
+    }
+
+    async fn enter(&self, chat_id: i64) -> OwnedSemaphorePermit {
+        let permit = self
+            .concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("Bot send semaphore must not be closed");
+        let mut limiter = self.limiter.lock().await;
+        limiter.wait(chat_id).await;
+        permit
+    }
+
+    async fn penalize(&self, chat_id: i64, delay: Duration) {
+        let mut limiter = self.limiter.lock().await;
+        limiter.penalize(chat_id, delay);
+    }
 }
 
 struct UpdateRateGate {
@@ -96,7 +140,7 @@ impl UpdateRateGate {
     }
 }
 
-pub async fn run(accounts: AccountsService) -> anyhow::Result<()> {
+pub async fn run(accounts: AccountsService, notifier: &NotifierConfig) -> anyhow::Result<()> {
     let token = std::env::var("TELEGRAM_BOT_TOKEN")
         .map_err(|_| anyhow::anyhow!("TELEGRAM_BOT_TOKEN is required for the bot process"))?;
     if token.trim().is_empty() {
@@ -106,11 +150,13 @@ pub async fn run(accounts: AccountsService) -> anyhow::Result<()> {
     let bot = Bot::new(token);
     let me = bot.get_me().await?;
     tracing::info!(bot_username = ?me.username, "starting Telegram Bot");
+    let _ = BOT_SEND_GATE.set(BotSendGate::new(notifier));
     let accounts =
         accounts.with_channel_verifier(Arc::new(TeloxideChannelVerifier::new(bot.clone(), me.id)));
 
     let state = Arc::new(AppState {
         accounts,
+        bot_username: me.username.clone(),
         message_gate: UpdateRateGate::new(Duration::from_millis(500)),
         callback_gate: UpdateRateGate::new(Duration::from_millis(250)),
     });
@@ -143,7 +189,7 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Handler
         return Ok(());
     }
 
-    let Some((command, args)) = parse_command(text) else {
+    let Some((command, args)) = parse_command(text, state.bot_username.as_deref()) else {
         send_plain(&bot, chat_id, "发送 /browse 浏览商家，或 /help 查看命令。").await?;
         return Ok(());
     };
@@ -261,7 +307,7 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Handler
             };
             match state
                 .accounts
-                .delete_subscription(user_id, subscription_id)
+                .delete_subscription(user_id, subscription_id, Utc::now())
                 .await
             {
                 Ok(()) => {
@@ -655,7 +701,7 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: Arc<AppState>) -
         CallbackAction::Unsubscribe(subscription_id) => {
             match state
                 .accounts
-                .delete_subscription(user_id, subscription_id)
+                .delete_subscription(user_id, subscription_id, Utc::now())
                 .await
             {
                 Ok(()) => {
@@ -864,10 +910,24 @@ async fn send_menu(
     rows: Vec<Vec<InlineKeyboardButton>>,
 ) -> Result<(), teloxide::RequestError> {
     let text = clip(&text.into(), 3_900);
-    bot.send_message(chat_id, text)
+    let _permit = match BOT_SEND_GATE.get() {
+        Some(gate) => Some(gate.enter(chat_id.0).await),
+        None => None,
+    };
+    match bot
+        .send_message(chat_id, text)
         .reply_markup(InlineKeyboardMarkup::new(rows))
-        .await?;
-    Ok(())
+        .await
+    {
+        Ok(_message) => Ok(()),
+        Err(teloxide::RequestError::RetryAfter(seconds)) => {
+            if let Some(gate) = BOT_SEND_GATE.get() {
+                gate.penalize(chat_id.0, seconds.duration()).await;
+            }
+            Err(teloxide::RequestError::RetryAfter(seconds))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn send_plain(
@@ -876,8 +936,20 @@ async fn send_plain(
     text: impl Into<String>,
 ) -> Result<(), teloxide::RequestError> {
     let text = clip(&text.into(), 3_900);
-    bot.send_message(chat_id, text).await?;
-    Ok(())
+    let _permit = match BOT_SEND_GATE.get() {
+        Some(gate) => Some(gate.enter(chat_id.0).await),
+        None => None,
+    };
+    match bot.send_message(chat_id, text).await {
+        Ok(_message) => Ok(()),
+        Err(teloxide::RequestError::RetryAfter(seconds)) => {
+            if let Some(gate) = BOT_SEND_GATE.get() {
+                gate.penalize(chat_id.0, seconds.duration()).await;
+            }
+            Err(teloxide::RequestError::RetryAfter(seconds))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn format_offer_line(offer: &OfferOption) -> String {
@@ -1036,14 +1108,23 @@ fn service_error_text(error: ServiceError) -> String {
     }
 }
 
-fn parse_command(text: &str) -> Option<(String, &str)> {
+fn parse_command<'a>(text: &'a str, bot_username: Option<&str>) -> Option<(String, &'a str)> {
     let trimmed = text.trim();
     let (first, rest) = match trimmed.split_once(char::is_whitespace) {
         Some((first, rest)) => (first, rest.trim()),
         None => (trimmed, ""),
     };
     let command = first.strip_prefix('/')?;
-    let command = command.split('@').next().unwrap_or("");
+    let (command, addressed_to) = match command.split_once('@') {
+        Some((command, addressed_to)) => (command, Some(addressed_to)),
+        None => (command, None),
+    };
+    if let Some(addressed_to) = addressed_to {
+        let expected = bot_username?;
+        if addressed_to.is_empty() || !addressed_to.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+    }
     if command.is_empty() {
         None
     } else {
@@ -1130,17 +1211,35 @@ mod tests {
     #[test]
     fn parses_commands_and_strips_bot_username() {
         assert_eq!(
-            parse_command("/start@ExampleBot"),
+            parse_command("/start@ExampleBot", Some("examplebot")),
             Some(("start".to_owned(), ""))
         );
         assert_eq!(
-            parse_command("/ADMIN add_whmcs example https://example.test Example"),
+            parse_command(
+                "/ADMIN add_whmcs example https://example.test Example",
+                Some("examplebot")
+            ),
             Some((
                 "admin".to_owned(),
                 "add_whmcs example https://example.test Example"
             ))
         );
-        assert_eq!(parse_command("not a command"), None);
+        assert_eq!(
+            parse_command("/start@OtherBot", Some("examplebot")),
+            None,
+            "a command addressed to another bot must be ignored"
+        );
+        assert_eq!(
+            parse_command("/start@", Some("examplebot")),
+            None,
+            "an empty username suffix must not fall back to a broadcast command"
+        );
+        assert_eq!(
+            parse_command("/start@ExampleBot", None),
+            None,
+            "without a known username, addressed commands are not accepted"
+        );
+        assert_eq!(parse_command("not a command", Some("examplebot")), None);
     }
 
     #[test]
@@ -1206,5 +1305,22 @@ mod tests {
         assert!(gate.allow(1001));
         assert!(!gate.allow(1001));
         assert!(gate.allow(1002));
+    }
+
+    #[tokio::test]
+    async fn bot_send_gate_paces_replies_to_the_same_chat() {
+        let mut notifier = tgmo_core::config::Config::for_tests("postgres://unused/test").notifier;
+        notifier.min_interval_ms = 0;
+        notifier.per_chat_interval_ms = 100;
+        let gate = BotSendGate::new(&notifier);
+        let started = Instant::now();
+        let first = gate.enter(1001).await;
+        drop(first);
+        let second = gate.enter(1001).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(90),
+            "second reply to the same chat was not paced"
+        );
+        drop(second);
     }
 }

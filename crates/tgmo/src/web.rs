@@ -29,6 +29,7 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
 const INIT_DATA_HEADER: &str = "x-telegram-init-data";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org https://telegram.org https://*.telegram.org https://t.me https://*.t.me";
 
 struct WebState {
     accounts: AccountsService,
@@ -305,6 +306,7 @@ async fn readyz(State(state): State<Arc<WebState>>) -> Response {
 async fn security_headers(request: axum::http::Request<Body>, next: Next) -> Response {
     let path = request.uri().path();
     let no_store = path.starts_with("/api/") || path == "/healthz" || path == "/readyz";
+    let static_asset = path == "/" || path == "/app.js" || path == "/styles.css";
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -315,18 +317,19 @@ async fn security_headers(request: axum::http::Request<Body>, next: Next) -> Res
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("DENY"),
-    );
+    // Telegram Web embeds Mini Apps in an iframe. X-Frame-Options cannot
+    // express an allow-list, so framing is limited with CSP frame-ancestors
+    // below to this origin and official Telegram Web origins.
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'",
-        ),
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
     );
     if no_store {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else if static_asset {
+        // The binary embeds its assets without content hashes. Force browsers
+        // to revalidate so an upgrade does not leave an old app.js cached.
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
     response
 }
@@ -568,7 +571,7 @@ async fn api_delete_subscription(
     }
     state
         .accounts
-        .delete_subscription(identity.user_id, subscription_id)
+        .delete_subscription(identity.user_id, subscription_id, Utc::now())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -660,6 +663,234 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    async fn seed_catalog(pool: &PgPool) -> (i64, i64) {
+        let now = Utc::now();
+        let merchant_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO merchants (slug, name, adapter_key)
+            VALUES ('ownership-demo', 'Ownership Demo', 'whmcs')
+            RETURNING id
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let source_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO sources (merchant_id, url, label)
+            VALUES ($1, 'https://merchant.example/store', 'Main')
+            RETURNING id
+            "#,
+        )
+        .bind(merchant_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let offer_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO offers (
+                merchant_id, external_id, authoritative_source_id,
+                canonical_url, name
+            )
+            VALUES ($1, 'sku-1', $2, 'https://merchant.example/store/sku-1', 'VPS One')
+            RETURNING id
+            "#,
+        )
+        .bind(merchant_id)
+        .bind(source_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO offer_state (
+                offer_id, stock_state, state_version, last_verified_at, state_changed_at
+            )
+            VALUES ($1, 'in_stock', 1, $2, $2)
+            "#,
+        )
+        .bind(offer_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO source_offers (source_id, offer_id, merchant_id, visible)
+            VALUES ($1, $2, $3, TRUE)
+            "#,
+        )
+        .bind(source_id)
+        .bind(offer_id)
+        .bind(merchant_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        (merchant_id, source_id)
+    }
+
+    #[sqlx::test(migrations = "../tgmo-core/migrations")]
+    async fn mini_app_api_enforces_ownership_idempotency_and_target_rules(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        let now = Utc::now();
+        for user_id in [9_101_i64, 9_102] {
+            store
+                .ensure_user(user_id, user_id, Some("synthetic"), Some("en"), now)
+                .await
+                .unwrap();
+        }
+        let (merchant_id, source_id) = seed_catalog(&pool).await;
+        let app = build_router(test_state(pool.clone()));
+        let owner = signed_init_data(TEST_TOKEN, 9_101, "Owner", now.timestamp());
+        let other = signed_init_data(TEST_TOKEN, 9_102, "Other", now.timestamp());
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/subscriptions",
+                Some(&owner),
+                Some(json!({"target_kind": "merchant", "target_id": merchant_id})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let merchant_subscription = response_json(response).await["id"]
+            .as_i64()
+            .expect("merchant subscription id");
+
+        // Repeating the same subscription request is idempotent.
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/subscriptions",
+                Some(&owner),
+                Some(json!({"target_kind": "merchant", "target_id": merchant_id})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["id"], merchant_subscription);
+
+        // `category` is accepted as an alias for a source subscription.
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/subscriptions",
+                Some(&owner),
+                Some(json!({"target_kind": "category", "target_id": source_id})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let source_subscription = response_json(response).await["id"]
+            .as_i64()
+            .expect("source subscription id");
+        assert_ne!(source_subscription, merchant_subscription);
+
+        // Another registered user must not be able to change or delete the
+        // owner's subscription, and the owner's row must remain untouched.
+        for (method, body) in [
+            (Method::PATCH, Some(json!({"enabled": false}))),
+            (Method::DELETE, None),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    method,
+                    &format!("/api/subscriptions/{merchant_subscription}"),
+                    Some(&other),
+                    body,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response_json(response).await["code"], "not_found");
+        }
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/subscriptions",
+                Some(&owner),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "authenticated API responses must not be cached"
+        );
+        let subscriptions = response_json(response).await;
+        assert_eq!(subscriptions.as_array().unwrap().len(), 2);
+        assert_eq!(subscriptions[0]["id"], merchant_subscription);
+        assert_eq!(subscriptions[0]["enabled"], true);
+        assert_eq!(subscriptions[1]["id"], source_subscription);
+        assert_eq!(subscriptions[1]["target_kind"], "source");
+        assert_eq!(subscriptions[1]["target_id"], source_id);
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/subscriptions",
+                Some(&owner),
+                Some(json!({"target_kind": "merchant", "target_id": 999_999})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // Disabled targets are unavailable even when the owner already has a
+        // subscription row for them.
+        sqlx::query("UPDATE merchants SET enabled = FALSE WHERE id = $1")
+            .bind(merchant_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/subscriptions",
+                Some(&owner),
+                Some(json!({"target_kind": "merchant", "target_id": merchant_id})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, "/healthz", None, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+
+        // `/readyz` must surface database unavailability as 503, not as a
+        // healthy liveness response.
+        pool.close().await;
+        let response = app
+            .oneshot(request(Method::GET, "/readyz", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response_json(response).await["status"], "unavailable");
     }
 
     #[sqlx::test(migrations = "../tgmo-core/migrations")]
@@ -984,10 +1215,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("x-frame-options"));
+        let csp = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .expect("CSP header");
         assert!(
+            csp.contains("frame-ancestors 'self' https://web.telegram.org"),
+            "Telegram Web must be allowed to frame the Mini App: {csp}"
+        );
+        assert!(
+            csp.contains("https://*.telegram.org"),
+            "Telegram Web subdomains must be allowed to frame the Mini App: {csp}"
+        );
+        assert_eq!(
             response
                 .headers()
-                .contains_key(header::CONTENT_SECURITY_POLICY)
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
         );
     }
 }

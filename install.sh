@@ -200,13 +200,17 @@ validate_env_file() {
     [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] \
         || die "TELEGRAM_BOT_TOKEN in ${ENV_FILE} does not look like a Bot API token"
 
-    [[ "$admin_ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] \
-        || die "TGMO_ADMIN_IDS in ${ENV_FILE} must be one or more positive numeric Telegram user IDs"
-    case ",${admin_ids}," in
-        *",123456789,"*)
-            warn "TGMO_ADMIN_IDS contains 123456789; make sure this is a real administrator ID"
-            ;;
-    esac
+    if [ -z "$admin_ids" ]; then
+        warn "TGMO_ADMIN_IDS is empty; /admin commands and administrator alerts will be unavailable"
+    else
+        [[ "$admin_ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] \
+            || die "TGMO_ADMIN_IDS in ${ENV_FILE} must be empty or a comma-separated list of positive numeric Telegram user IDs"
+        case ",${admin_ids}," in
+            *",123456789,"*)
+                warn "TGMO_ADMIN_IDS contains 123456789; make sure this is a real administrator ID"
+                ;;
+        esac
+    fi
 
     case "$database_url" in
         postgres://*|postgresql://*) ;;
@@ -311,11 +315,15 @@ if [ ! -f "$ENV_FILE" ]; then
     done
 
     while :; do
-        printf 'Numeric Telegram admin user IDs (comma-separated): ' >&2
+        printf 'Numeric Telegram admin user IDs (comma-separated; leave empty for none): ' >&2
         IFS= read -r admin_ids < /dev/tty || die "failed to read admin IDs"
         admin_ids="${admin_ids//[[:space:]]/}"
+        if [ -z "$admin_ids" ]; then
+            warn "No administrators configured; /admin commands will be unavailable until TGMO_ADMIN_IDS is updated"
+            break
+        fi
         [[ "$admin_ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] \
-            || { warn "enter one or more positive numeric IDs separated by commas"; continue; }
+            || { warn "enter positive numeric IDs separated by commas, or leave empty"; continue; }
         break
     done
 
@@ -351,6 +359,11 @@ if [ ! -f "$ENV_FILE" ]; then
     log "Wrote ${ENV_FILE} (mode 0600)"
 else
     log "Using existing ${ENV_FILE}"
+    if [ "$(stat -c '%u:%g:%a' "$ENV_FILE" 2>/dev/null || true)" != "0:0:600" ]; then
+        warn "Tightening permissions on existing ${ENV_FILE} to root:root 0600"
+        chown root:root "$ENV_FILE"
+        chmod 0600 "$ENV_FILE"
+    fi
 fi
 
 validate_env_file

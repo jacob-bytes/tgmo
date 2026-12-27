@@ -133,7 +133,7 @@ jobs:
 
           ### Install
 
-          Requirements: Linux with systemd, PostgreSQL 16, a Telegram Bot Token, and numeric Telegram admin user ID(s).
+          Requirements: Linux with systemd, PostgreSQL 16, and a Telegram Bot Token. Numeric Telegram admin user IDs are optional, but `/admin` commands require at least one configured ID.
 
           Review the installer, then run it for this release:
 
@@ -164,11 +164,20 @@ jobs:
             dist/SHA256SUMS
           )
           prerelease=()
+          prerelease_edit=(--prerelease=false)
           case "$TAG" in
-            *-*) prerelease=(--prerelease) ;;
+            *-*)
+              prerelease=(--prerelease)
+              prerelease_edit=(--prerelease=true)
+              ;;
           esac
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "TGMO ${TAG}" \
+              --notes-file release-notes.md \
+              --draft=false \
+              "${prerelease_edit[@]}"
           else
             gh release create "$TAG" "${assets[@]}" \
               --title "TGMO ${TAG}" \

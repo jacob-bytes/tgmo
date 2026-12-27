@@ -18,7 +18,9 @@ use tgmo_core::{
     domain::SubscriptionTarget,
     http::{FetchError, FetchedPage, PageFetcher},
     monitor::Monitor,
-    notify::{AlertOutcome, DeliveryOutcome, DeliveryWorker, MessageSender, SendError},
+    notify::{
+        AlertOutcome, DeliveryError, DeliveryOutcome, DeliveryWorker, MessageSender, SendError,
+    },
     store::Store,
 };
 use url::Url;
@@ -280,7 +282,11 @@ async fn rate_limit_is_respected_without_duplicate_logical_delivery(pool: PgPool
         }
         other => panic!("unexpected outcome: {other:?}"),
     };
-    assert_eq!(next_attempt_at, first + Duration::seconds(2));
+    assert!(next_attempt_at >= first + Duration::seconds(2));
+    assert!(
+        next_attempt_at <= first + Duration::seconds(2) + Duration::milliseconds(1_500),
+        "next attempt must be response time + retry_after + bounded jitter"
+    );
     let rows = delivery_rows(&pool).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, delivery_id);
@@ -335,6 +341,127 @@ async fn rate_limit_is_respected_without_duplicate_logical_delivery(pool: PgPool
 }
 
 #[sqlx::test]
+async fn rate_limit_pauses_other_destinations_until_retry_after(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t1 = restock_ready(&pool, &config, &[1001, 1002]).await;
+    let sender = FakeSender::new(vec![Err(SendError::RetryAfter { seconds: 1 }), Ok(7006)]);
+    let mut worker = DeliveryWorker::new(
+        store.clone(),
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+
+    let first = worker.process_one(t1 + Duration::seconds(1)).await.unwrap();
+    assert!(matches!(first, DeliveryOutcome::RetryScheduled { .. }));
+    assert_eq!(sender.call_count(), 1);
+
+    // The second delivery belongs to a different chat and is already due.
+    // A Telegram 429 from one send must still pause the shared send loop
+    // until retry_after (plus jitter) has elapsed.
+    let started = Instant::now();
+    let second = worker
+        .process_one(t1 + Duration::seconds(10))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(second, DeliveryOutcome::Sent { .. }));
+    assert_eq!(sender.call_count(), 2);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900),
+        "second destination was sent after only {elapsed:?}, ignoring the 429 penalty"
+    );
+}
+
+#[sqlx::test]
+async fn pause_during_rate_limit_wait_prevents_the_send(pool: PgPool) {
+    let mut config = base_config();
+    config.notifier.per_chat_interval_ms = 1_000;
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (accounts, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    store.ensure_user(1001, 1001, None, None, t0).await.unwrap();
+    accounts
+        .subscribe(1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page_offers(&[0, 0])),
+        FakeReply::Page(page_offers(&[1, 1])),
+    ]);
+    let monitor = monitor(&store, &config, fetcher);
+    monitor.process_one(t0).await.unwrap();
+    let restock_at = t0 + Duration::seconds(61);
+    monitor.process_one(restock_at).await.unwrap();
+    let subscription_id = accounts.list_subscriptions(1001).await.unwrap()[0].id;
+
+    let sender = FakeSender::new(vec![Ok(7007), Ok(7008)]);
+    let mut worker = DeliveryWorker::new(
+        store.clone(),
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    let first = worker
+        .process_one(restock_at + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert!(matches!(first, DeliveryOutcome::Sent { .. }));
+    assert_eq!(sender.call_count(), 1);
+
+    let pending_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM deliveries WHERE status = 'pending' ORDER BY id LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pause_store = store.clone();
+    let pause_config = config.clone();
+    let worker_task =
+        tokio::spawn(async move { worker.process_one(restock_at + Duration::seconds(2)).await });
+
+    // Wait until the second delivery is claimed (`sending`), then give the
+    // worker time to pass its pre-wait checks while it sleeps for the rate
+    // limiter. The pause therefore lands between the two checks.
+    let mut claimed = false;
+    for _ in 0..200 {
+        let status: String = sqlx::query_scalar("SELECT status FROM deliveries WHERE id = $1")
+            .bind(pending_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if status == "sending" {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(claimed, "second delivery was never claimed");
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let pause_accounts = AccountsService::new(pause_store, &pause_config);
+    pause_accounts
+        .set_subscription_enabled(
+            1001,
+            subscription_id,
+            false,
+            restock_at + Duration::seconds(3),
+        )
+        .await
+        .unwrap();
+
+    let outcome = worker_task.await.unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::Canceled {
+            delivery_id: pending_id,
+            reason: "subscription_inactive",
+        }
+    );
+    assert_eq!(sender.call_count(), 1);
+}
+
+#[sqlx::test]
 async fn expired_sending_lease_is_recovered(pool: PgPool) {
     let config = base_config();
     let store = Store::new(pool.clone());
@@ -365,7 +492,7 @@ async fn expired_sending_lease_is_recovered(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn canceled_subscription_is_rechecked_before_send(pool: PgPool) {
+async fn pausing_subscription_cancels_pending_delivery_immediately(pool: PgPool) {
     let config = base_config();
     let store = Store::new(pool.clone());
     let t1 = restock_ready(&pool, &config, &[1001]).await;
@@ -376,6 +503,10 @@ async fn canceled_subscription_is_rechecked_before_send(pool: PgPool) {
         .set_subscription_enabled(1001, subscription[0].id, false, t1)
         .await
         .unwrap();
+    let rows = delivery_rows(&pool).await;
+    assert_eq!(rows[0].1, "canceled");
+    assert_eq!(rows[0].2, 0);
+    assert_eq!(rows[0].3.as_deref(), Some("subscription_inactive"));
 
     let sender = FakeSender::new(vec![Ok(7003)]);
     let mut worker = DeliveryWorker::new(
@@ -385,18 +516,139 @@ async fn canceled_subscription_is_rechecked_before_send(pool: PgPool) {
         vec![ADMIN_ID],
     );
     let outcome = worker.process_one(t1 + Duration::seconds(1)).await.unwrap();
+    assert_eq!(outcome, DeliveryOutcome::Idle);
+    assert_eq!(sender.call_count(), 0);
+}
+
+#[sqlx::test]
+async fn resubscribing_after_pause_does_not_revive_a_canceled_delivery(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t1 = restock_ready(&pool, &config, &[1001]).await;
+    let accounts = AccountsService::new(store.clone(), &config);
+    let subscription = &accounts.list_subscriptions(1001).await.unwrap()[0];
+
+    accounts
+        .set_subscription_enabled(1001, subscription.id, false, t1 + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(delivery_rows(&pool).await[0].1, "canceled");
+    accounts
+        .set_subscription_enabled(1001, subscription.id, true, t1 + Duration::seconds(2))
+        .await
+        .unwrap();
     assert_eq!(
-        outcome,
-        DeliveryOutcome::Canceled {
-            delivery_id: 1,
-            reason: "subscription_inactive",
-        }
+        delivery_rows(&pool).await[0].1,
+        "canceled",
+        "resuming a subscription must not resurrect an event canceled by pausing"
+    );
+
+    let sender = FakeSender::new(vec![Ok(7004)]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    assert_eq!(
+        worker.process_one(t1 + Duration::seconds(3)).await.unwrap(),
+        DeliveryOutcome::Idle
     );
     assert_eq!(sender.call_count(), 0);
-    let rows = delivery_rows(&pool).await;
-    assert_eq!(rows[0].1, "canceled");
-    assert_eq!(rows[0].2, 0);
-    assert_eq!(rows[0].3.as_deref(), Some("subscription_inactive"));
+}
+
+#[sqlx::test]
+async fn resubscribing_after_delete_does_not_revive_a_canceled_delivery(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t1 = restock_ready(&pool, &config, &[1001]).await;
+    let accounts = AccountsService::new(store.clone(), &config);
+    let subscription = &accounts.list_subscriptions(1001).await.unwrap()[0];
+    let source_id: i64 = sqlx::query_scalar("SELECT source_id FROM subscriptions WHERE id = $1")
+        .bind(subscription.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    accounts
+        .delete_subscription(1001, subscription.id, t1 + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(delivery_rows(&pool).await[0].1, "canceled");
+    accounts
+        .subscribe(
+            1001,
+            SubscriptionTarget::Source(source_id),
+            t1 + Duration::seconds(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_rows(&pool).await[0].1,
+        "canceled",
+        "a new subscription must not backfill an event from before the deletion"
+    );
+
+    let sender = FakeSender::new(vec![Ok(7005)]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    assert_eq!(
+        worker.process_one(t1 + Duration::seconds(3)).await.unwrap(),
+        DeliveryOutcome::Idle
+    );
+    assert_eq!(sender.call_count(), 0);
+}
+
+#[sqlx::test]
+async fn pausing_one_subscription_keeps_delivery_covered_by_another(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t1 = restock_ready(&pool, &config, &[1001]).await;
+    let accounts = AccountsService::new(store.clone(), &config);
+    let source_subscription = accounts.list_subscriptions(1001).await.unwrap()[0].clone();
+    let merchant_id: i64 = sqlx::query_scalar("SELECT merchant_id FROM sources WHERE id = $1")
+        .bind(source_subscription.target_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let merchant_subscription = accounts
+        .subscribe(
+            1001,
+            SubscriptionTarget::Merchant(merchant_id),
+            t1 + Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+
+    accounts
+        .set_subscription_enabled(
+            1001,
+            source_subscription.id,
+            false,
+            t1 + Duration::seconds(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_rows(&pool).await[0].1,
+        "pending",
+        "the enabled merchant subscription still covers the event"
+    );
+
+    accounts
+        .set_subscription_enabled(
+            1001,
+            merchant_subscription,
+            false,
+            t1 + Duration::seconds(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivery_rows(&pool).await[0].1, "canceled");
 }
 
 #[sqlx::test]
@@ -764,7 +1016,7 @@ async fn users_only_modify_their_own_subscriptions_and_disabled_targets_are_unav
         .unwrap_err();
     assert!(matches!(denied, ServiceError::NotFound(_)));
     let denied = accounts
-        .delete_subscription(1002, subscription_id)
+        .delete_subscription(1002, subscription_id, t0)
         .await
         .unwrap_err();
     assert!(matches!(denied, ServiceError::NotFound(_)));
@@ -1020,6 +1272,9 @@ async fn channel_unbind_before_send_cancels_pending_delivery(pool: PgPool) {
         .admin_unbind_channel(ADMIN_ID, binding_id, restock_at)
         .await
         .unwrap();
+    let rows = delivery_rows(&pool).await;
+    assert_eq!(rows[0].1, "canceled");
+    assert_eq!(rows[0].3.as_deref(), Some("subscription_inactive"));
     let sender = FakeSender::new(vec![Ok(8110)]);
     let mut worker = DeliveryWorker::new(
         store,
@@ -1031,13 +1286,7 @@ async fn channel_unbind_before_send_cancels_pending_delivery(pool: PgPool) {
         .process_one(restock_at + Duration::seconds(1))
         .await
         .unwrap();
-    assert_eq!(
-        outcome,
-        DeliveryOutcome::Canceled {
-            delivery_id: 1,
-            reason: "subscription_inactive",
-        }
-    );
+    assert_eq!(outcome, DeliveryOutcome::Idle);
     assert_eq!(sender.call_count(), 0);
     let rows = delivery_rows(&pool).await;
     assert_eq!(rows[0].1, "canceled");
@@ -1050,6 +1299,65 @@ async fn channel_unbind_before_send_cancels_pending_delivery(pool: PgPool) {
         channel_enabled,
         "unbinding must not disable unrelated channel bindings"
     );
+}
+
+#[sqlx::test]
+async fn rebinding_channel_after_unbind_does_not_revive_old_delivery(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (_, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    let verifier = FakeVerifier::new(&[(-1001, FakeChannelReply::Ok("Channel One".to_owned()))]);
+    let accounts = AccountsService::new(store.clone(), &config).with_channel_verifier(verifier);
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page_offers(&[0])),
+        FakeReply::Page(page_offers(&[1])),
+    ]);
+    let monitor = monitor(&store, &config, fetcher);
+    monitor.process_one(t0).await.unwrap();
+    let binding_id = accounts
+        .admin_bind_channel(ADMIN_ID, -1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+    let restock_at = t0 + Duration::seconds(61);
+    monitor.process_one(restock_at).await.unwrap();
+    assert_eq!(delivery_rows(&pool).await[0].1, "pending");
+
+    accounts
+        .admin_unbind_channel(ADMIN_ID, binding_id, restock_at + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(delivery_rows(&pool).await[0].1, "canceled");
+    accounts
+        .admin_bind_channel(
+            ADMIN_ID,
+            -1001,
+            SubscriptionTarget::Source(source_id),
+            restock_at + Duration::seconds(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_rows(&pool).await[0].1,
+        "canceled",
+        "rebinding a channel must not resurrect an event canceled by unbinding"
+    );
+
+    let sender = FakeSender::new(vec![Ok(8111)]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    assert_eq!(
+        worker
+            .process_one(restock_at + Duration::seconds(3))
+            .await
+            .unwrap(),
+        DeliveryOutcome::Idle
+    );
+    assert_eq!(sender.call_count(), 0);
 }
 
 #[sqlx::test]
@@ -1365,14 +1673,23 @@ async fn admin_alert_queue_retries_and_escapes_plain_text(pool: PgPool) {
     );
 
     let outcome = worker.process_admin_alert(t0).await.unwrap();
-    assert_eq!(
-        outcome,
+    let next_attempt_at = match outcome {
         AlertOutcome::RetryScheduled {
-            alert_id: 1,
-            error_kind: "rate_limited",
-            next_attempt_at: t0 + Duration::seconds(2),
+            alert_id,
+            error_kind,
+            next_attempt_at,
+        } => {
+            assert_eq!(alert_id, 1);
+            assert_eq!(error_kind, "rate_limited");
+            assert!(next_attempt_at >= t0 + Duration::seconds(2));
+            assert!(
+                next_attempt_at <= t0 + Duration::seconds(2) + Duration::milliseconds(1_500),
+                "next attempt must be response time + retry_after + bounded jitter"
+            );
+            next_attempt_at
         }
-    );
+        other => panic!("unexpected outcome: {other:?}"),
+    };
     let state: (String, i32) =
         sqlx::query_as("SELECT status, attempts FROM admin_alerts WHERE id = 1")
             .fetch_one(&pool)
@@ -1381,10 +1698,7 @@ async fn admin_alert_queue_retries_and_escapes_plain_text(pool: PgPool) {
     assert_eq!(state, ("pending".to_owned(), 1));
     assert_eq!(sender.call_count(), 1);
 
-    let outcome = worker
-        .process_admin_alert(t0 + Duration::seconds(2))
-        .await
-        .unwrap();
+    let outcome = worker.process_admin_alert(next_attempt_at).await.unwrap();
     assert_eq!(
         outcome,
         AlertOutcome::Sent {
@@ -1402,6 +1716,215 @@ async fn admin_alert_queue_retries_and_escapes_plain_text(pool: PgPool) {
     assert!(calls[0].1.contains("TGMO 管理员告警"));
     assert!(calls[0].1.contains("Something &lt;unsafe&gt; &amp; raw"));
     assert!(!calls[0].1.contains("<unsafe>"));
+}
+
+#[sqlx::test]
+async fn authentication_failure_does_not_dead_letter_pending_delivery(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t1 = restock_ready(&pool, &config, &[1001]).await;
+    let sender = FakeSender::new(vec![
+        Err(SendError::Auth("invalid bot token".to_owned())),
+        Ok(7002),
+    ]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    let first = t1 + Duration::seconds(1);
+
+    let error = worker.process_one(first).await.unwrap_err();
+    assert!(matches!(error, DeliveryError::Authentication(_)));
+    let rows = delivery_rows(&pool).await;
+    assert_eq!(rows[0].1, "sending");
+    assert_eq!(
+        rows[0].2, 0,
+        "authentication failure must not consume an attempt"
+    );
+    assert_eq!(rows[0].3, None);
+    assert_eq!(sender.call_count(), 1);
+
+    let retry =
+        first + Duration::seconds(config.notifier.lease_seconds as i64) + Duration::seconds(1);
+    let outcome = worker.process_one(retry).await.unwrap();
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::Sent {
+            delivery_id: 1,
+            message_id: 7002,
+        }
+    );
+}
+
+#[sqlx::test]
+async fn blocked_admin_alert_cancels_other_alerts_and_marks_admin_unreachable(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    store
+        .enqueue_admin_alert(&[ADMIN_ID], "first", None, "First alert", t0)
+        .await
+        .unwrap();
+    store
+        .enqueue_admin_alert(&[ADMIN_ID], "second", None, "Second alert", t0)
+        .await
+        .unwrap();
+    let sender = FakeSender::new(vec![Err(SendError::Blocked(
+        "bot was blocked by the user".to_owned(),
+    ))]);
+    let mut worker = DeliveryWorker::new(
+        store.clone(),
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+
+    let outcome = worker.process_admin_alert(t0).await.unwrap();
+    assert_eq!(
+        outcome,
+        AlertOutcome::Dead {
+            alert_id: 1,
+            error_kind: "admin_unreachable",
+        }
+    );
+    let alerts: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT id, status, last_error_kind FROM admin_alerts ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        alerts,
+        vec![
+            (1, "dead".to_owned(), Some("admin_unreachable".to_owned())),
+            (
+                2,
+                "canceled".to_owned(),
+                Some("destination_unreachable".to_owned())
+            ),
+        ]
+    );
+    let reachable: bool =
+        sqlx::query_scalar("SELECT dm_reachable FROM users WHERE telegram_user_id = $1")
+            .bind(ADMIN_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!reachable);
+    assert_eq!(
+        store
+            .enqueue_admin_alert(&[ADMIN_ID], "third", None, "Third alert", t0)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(sender.call_count(), 1);
+
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0 + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .enqueue_admin_alert(
+                &[ADMIN_ID],
+                "fourth",
+                None,
+                "Fourth alert",
+                t0 + Duration::seconds(1)
+            )
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[sqlx::test]
+async fn alert_for_removed_or_unreachable_admin_is_canceled_before_send(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    store
+        .enqueue_admin_alert(&[ADMIN_ID], "first", None, "First alert", t0)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET dm_reachable = FALSE WHERE telegram_user_id = $1")
+        .bind(ADMIN_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sender = FakeSender::new(vec![Ok(8400)]);
+    let mut worker = DeliveryWorker::new(
+        store.clone(),
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    assert_eq!(
+        worker.process_admin_alert(t0).await.unwrap(),
+        AlertOutcome::Canceled {
+            alert_id: 1,
+            reason: "recipient_not_admin",
+        }
+    );
+    assert_eq!(sender.call_count(), 0);
+
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0 + Duration::seconds(1))
+        .await
+        .unwrap();
+    store
+        .enqueue_admin_alert(
+            &[ADMIN_ID],
+            "second",
+            None,
+            "Second alert",
+            t0 + Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+    let mut worker =
+        DeliveryWorker::new(store, sender.clone(), config.notifier.clone(), Vec::new());
+    assert_eq!(
+        worker
+            .process_admin_alert(t0 + Duration::seconds(2))
+            .await
+            .unwrap(),
+        AlertOutcome::Canceled {
+            alert_id: 2,
+            reason: "recipient_not_admin",
+        }
+    );
+    assert_eq!(sender.call_count(), 0);
+    let alerts: Vec<(String, i32, Option<String>)> =
+        sqlx::query_as("SELECT status, attempts, last_error_kind FROM admin_alerts ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        alerts,
+        vec![
+            (
+                "canceled".to_owned(),
+                0,
+                Some("recipient_not_admin".to_owned())
+            ),
+            (
+                "canceled".to_owned(),
+                0,
+                Some("recipient_not_admin".to_owned())
+            ),
+        ]
+    );
 }
 
 #[sqlx::test]

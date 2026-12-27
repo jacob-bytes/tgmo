@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use anyhow::Context;
 use chrono::Utc;
 use teloxide::prelude::*;
 use tgmo_core::{
@@ -33,7 +34,11 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
         config.worker.clone(),
         admin_user_ids.clone(),
     );
-    let sender = Arc::new(TeloxideSender::new(Bot::new(token)));
+    let bot = Bot::new(token);
+    bot.get_me()
+        .await
+        .context("validating Telegram Bot token for the worker")?;
+    let sender = Arc::new(TeloxideSender::new(bot));
     let mut notifier = DeliveryWorker::new(store, sender, config.notifier.clone(), admin_user_ids);
 
     let monitor_idle = Duration::from_millis(config.worker.idle_poll_ms.max(1));
@@ -71,6 +76,10 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
             loop {
                 match notifier.process_admin_alert(Utc::now()).await {
                     Ok(AlertOutcome::Idle) => {}
+                    Ok(AlertOutcome::Canceled { alert_id, reason }) => {
+                        info!(alert_id, reason, "admin alert canceled");
+                        continue;
+                    }
                     Ok(AlertOutcome::Sent { alert_id, message_id }) => {
                         info!(alert_id, message_id, "admin alert sent");
                         continue;

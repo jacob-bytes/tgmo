@@ -84,7 +84,7 @@ pub fn parse_whmcs_page(page: &FetchedPage) -> Result<AdapterOutput, AdapterErro
             }
         };
 
-        let external_id = product_external_id(block.value().attr("id"), &url);
+        let external_id = product_external_id(block, &url);
         let Some(external_id) = external_id else {
             warnings.push("skipped product block without a stable identifier".to_owned());
             continue;
@@ -102,15 +102,8 @@ pub fn parse_whmcs_page(page: &FetchedPage) -> Result<AdapterOutput, AdapterErro
 
         let stock_text = block.select(&qty_selector).next().map(normalized_text);
         let (stock_state, stock_quantity) = match stock_text.as_deref() {
-            Some(text) => match first_integer(text) {
-                Some(quantity) => (
-                    if quantity > 0 {
-                        StockState::InStock
-                    } else {
-                        StockState::OutOfStock
-                    },
-                    Some(quantity),
-                ),
+            Some(text) => match parse_stock_text(text) {
+                Some(state) => state,
                 None => {
                     warnings.push(format!(
                         "product {external_id} has an unparseable stock field"
@@ -184,18 +177,80 @@ fn normalized_text(element: ElementRef<'_>) -> String {
         .join(" ")
 }
 
-fn product_external_id(block_id: Option<&str>, url: &Url) -> Option<String> {
-    if let Some(id) = block_id {
+fn product_external_id(block: ElementRef<'_>, url: &Url) -> Option<String> {
+    if let Some(id) = block.value().attr("id") {
         if let Some(rest) = id.strip_prefix("product") {
             if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
                 return Some(rest.to_owned());
             }
         }
     }
-    url.path_segments()?
+    // Stable explicit data attributes are preferred for themes that do not
+    // use WHMCS's `id="productNNNN"` markup.
+    for attribute in ["data-product-id", "data-product", "data-pid"] {
+        if let Some(value) = block.value().attr(attribute) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    // Standard WHMCS order links carry the product id in `pid` (or
+    // `product_id`) even when the path is the shared `cart.php` script.
+    for (key, value) in url.query_pairs() {
+        if matches!(key.as_ref(), "pid" | "product_id" | "productid") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    let segment = url
+        .path_segments()?
         .rev()
-        .find(|segment| !segment.is_empty())
-        .map(ToOwned::to_owned)
+        .find(|segment| !segment.is_empty())?;
+    // A script endpoint such as `cart.php` without a product query parameter
+    // is not a unique product identity. Refuse to collapse every card onto
+    // the same synthetic id.
+    if segment.contains('.') {
+        return None;
+    }
+    Some(segment.to_owned())
+}
+
+fn parse_stock_text(text: &str) -> Option<(StockState, Option<i32>)> {
+    if let Some(quantity) = first_integer(text) {
+        return Some((
+            if quantity > 0 {
+                StockState::InStock
+            } else {
+                StockState::OutOfStock
+            },
+            Some(quantity),
+        ));
+    }
+    let normalized = text.to_lowercase();
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "out of stock",
+        "sold out",
+        "not in stock",
+        "not available",
+        "unavailable",
+        "缺货",
+        "售罄",
+        "无货",
+    ] {
+        if normalized == phrase {
+            return Some((StockState::OutOfStock, None));
+        }
+    }
+    for phrase in ["in stock", "available", "有货", "现货", "在售"] {
+        if normalized == phrase {
+            return Some((StockState::InStock, None));
+        }
+    }
+    None
 }
 
 fn first_integer(text: &str) -> Option<i32> {
@@ -286,6 +341,98 @@ mod tests {
         assert_eq!(first_integer("12 available"), Some(12));
         assert_eq!(first_integer("unknown"), None);
         assert_eq!(first_integer("Out of stock"), None);
+    }
+
+    #[test]
+    fn whmcs_cart_links_use_a_stable_product_id() {
+        let page = fixture_page(
+            r#"
+            <html><body>
+              <article class="tt-single-product">
+                <div class="tt-product-name"><h5>Alpha</h5></div>
+                <span class="qty">In stock</span>
+                <span class="price">$1.00</span>
+                <a class="btn-order-now" href="/cart.php?a=add&amp;pid=101">Order</a>
+              </article>
+              <article class="tt-single-product">
+                <div class="tt-product-name"><h5>Beta</h5></div>
+                <span class="qty">Out of stock</span>
+                <span class="price">$2.00</span>
+                <a class="btn-order-now" href="/cart.php?a=add&amp;product_id=202">Order</a>
+              </article>
+              <article class="tt-single-product" data-product-id="303">
+                <div class="tt-product-name"><h5>Gamma</h5></div>
+                <span class="qty">0 available</span>
+                <span class="price">$3.00</span>
+                <a class="btn-order-now" href="/store/gamma">Order</a>
+              </article>
+            </body></html>
+            "#,
+        );
+        let output = parse_whmcs_page(&page).unwrap();
+        let ids: Vec<_> = output
+            .offers
+            .iter()
+            .map(|offer| offer.external_id.as_str())
+            .collect();
+        assert_eq!(ids, ["101", "202", "303"]);
+        assert_eq!(output.offers[0].stock_state, StockState::InStock);
+        assert_eq!(output.offers[1].stock_state, StockState::OutOfStock);
+        assert_eq!(output.offers[2].stock_state, StockState::OutOfStock);
+        assert!(output.warnings.is_empty());
+    }
+
+    #[test]
+    fn script_endpoint_without_a_product_id_is_not_used_as_an_identity() {
+        let page = fixture_page(
+            r#"
+            <html><body>
+              <article class="tt-single-product">
+                <div class="tt-product-name"><h5>Valid</h5></div>
+                <span class="qty">1 available</span>
+                <a class="btn-order-now" href="/store/valid">Order</a>
+              </article>
+              <article class="tt-single-product">
+                <div class="tt-product-name"><h5>No id</h5></div>
+                <span class="qty">1 available</span>
+                <a class="btn-order-now" href="/cart.php?a=add">Order</a>
+              </article>
+            </body></html>
+            "#,
+        );
+        let output = parse_whmcs_page(&page).unwrap();
+        assert_eq!(output.offers.len(), 1);
+        assert_eq!(output.offers[0].external_id, "valid");
+        assert!(
+            output
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("without a stable identifier")),
+            "expected an explicit warning, got {:?}",
+            output.warnings
+        );
+    }
+
+    #[test]
+    fn explicit_text_stock_labels_are_recognized() {
+        assert_eq!(
+            parse_stock_text("Out of stock"),
+            Some((StockState::OutOfStock, None))
+        );
+        assert_eq!(
+            parse_stock_text("In stock"),
+            Some((StockState::InStock, None))
+        );
+        assert_eq!(
+            parse_stock_text("Sold out"),
+            Some((StockState::OutOfStock, None))
+        );
+        assert_eq!(parse_stock_text("现货"), Some((StockState::InStock, None)));
+        assert_eq!(parse_stock_text("unknown"), None);
+        assert_eq!(
+            parse_stock_text("not in stock"),
+            Some((StockState::OutOfStock, None))
+        );
     }
 
     #[tokio::test]

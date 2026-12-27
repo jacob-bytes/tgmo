@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use tgmo_core::{
@@ -41,6 +41,53 @@ struct TestServer {
     base_url: String,
     hits: Arc<Mutex<HashMap<String, usize>>>,
     task: JoinHandle<()>,
+}
+
+struct StreamingServer {
+    base_url: String,
+    task: JoinHandle<()>,
+}
+
+impl Drop for StreamingServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A chunked response that sends one complete chunk larger than the fetcher's
+/// limit and then deliberately never terminates the body. A fetcher that
+/// buffers the whole response first waits for its timeout; a streaming fetcher
+/// must fail as soon as the configured byte limit is crossed.
+async fn spawn_unterminated_chunked_server(payload_len: usize) -> StreamingServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let Ok((mut stream, _peer)) = listener.accept().await else {
+            return;
+        };
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request).await;
+        let headers =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+        if stream.write_all(headers).await.is_err() {
+            return;
+        }
+        let payload = vec![b'a'; payload_len];
+        let chunk_header = format!("{:x}\r\n", payload.len());
+        if stream.write_all(chunk_header.as_bytes()).await.is_err()
+            || stream.write_all(&payload).await.is_err()
+            || stream.write_all(b"\r\n").await.is_err()
+        {
+            return;
+        }
+        // Hold the connection open to model a stalled/large chunked stream.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let _ = stream.shutdown().await;
+    });
+    StreamingServer {
+        base_url: format!("http://{address}"),
+        task,
+    }
 }
 
 impl Drop for TestServer {
@@ -247,4 +294,43 @@ async fn requests_to_the_same_domain_are_paced() {
         elapsed.as_millis() >= 70,
         "second request was not paced: {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn oversized_chunked_body_is_rejected_while_streaming() {
+    let server = spawn_unterminated_chunked_server(64 * 1024).await;
+    let mut config = fetch_config();
+    config.max_response_bytes = 1024;
+    config.timeout_seconds = 2;
+    let fetcher = HttpFetcher::new(config).unwrap();
+    let url = Url::parse(&format!("{}/large", server.base_url)).unwrap();
+
+    let started = Instant::now();
+    let error = fetcher.fetch(&url).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(matches!(error, FetchError::TooLarge), "{error:?}");
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "fetcher waited for the full response instead of enforcing the limit while streaming: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn private_hostname_is_rejected_before_connecting() {
+    let server = spawn_server(HashMap::from([(
+        "/private-host",
+        Route::new(200, "must not be fetched"),
+    )]))
+    .await;
+    let mut config = fetch_config();
+    config.allow_private_hosts = false;
+    let fetcher = HttpFetcher::new(config).unwrap();
+    let port = Url::parse(&server.base_url).unwrap().port().unwrap();
+    let url = Url::parse(&format!("http://localhost:{port}/private-host")).unwrap();
+
+    let error = fetcher.fetch(&url).await.unwrap_err();
+
+    assert!(matches!(error, FetchError::ForbiddenTarget(_)), "{error:?}");
+    assert!(server.hits.lock().unwrap().is_empty());
 }

@@ -2,80 +2,88 @@
 
 > 工作名，最终项目名称待定。
 
-TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页或接口，识别“缺货 → 有货”的变化，并通过 Telegram Bot 私信和频道触达订阅者；可选 Mini App 用户端用于浏览当前确认库存和管理订阅。
+TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页，识别明确确认的“缺货 → 有货”变化，通过 Telegram Bot 私信或频道通知订阅者；可选 Mini App 用户端用于浏览当前确认库存和管理订阅。
 
-> **当前状态：M3 首个切片已实现并通过自动化测试。** 在 M2 的 Bot 私信、Telegram 频道发布、管理员告警、发送前复核和 5,000 条队列验证之上，新增可选的 Telegram Mini App 用户端：`initData` 校验、商家/品类/商品与当前确认库存浏览、订阅管理。仓库提供由 tag 触发的 GitHub Release 构建，产出 Linux `x86_64`/`aarch64` 二进制、systemd 单元、校验和与 `install.sh`；这些发布目前用于实机部署验证，尚不是公开发布的 MVP：真实 Telegram Bot Token/客户端的端到端联调和许可证选择仍未完成。产品边界、架构和不可违反的约束见下方文档。
+> **当前状态：0.1.1 早期版本。** 自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验和订阅 API（89 项通过，另有 1 项默认忽略的实时站点 smoke test）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
+
+## Mini App 截图
+
+| 商家目录 | 当前库存 | 我的订阅 | 深色主题 |
+|---|---|---|---|
+| ![商家目录](docs/screenshots/mini-app-merchants.png) | ![当前库存](docs/screenshots/mini-app-stock.png) | ![我的订阅](docs/screenshots/mini-app-subscriptions.png) | ![深色主题](docs/screenshots/mini-app-dark.png) |
+
+截图来自本仓库 Mini App 的本地实际运行，使用合成测试数据（用户名 “Lin”，商家 **Kumo Cloud / Northstar Host / Harbor VPS**）和 Telegram WebApp 测试桩；不是对真实 Telegram 客户端、真实商家或真实在售库存的验证。
+
+## 能做什么
+
+- **共享监控**：按商家数据源轮询公开页面，不按订阅人数重复抓取；当前提供 WHMCS 商品列表解析器。
+- **明确库存转换**：首次发现只建立基线；`unknown` 和抓取失败不会当作缺货；只有确认的“缺货 → 有货”才生成补货事件，并遵守确认次数和冷却时间。
+- **双通道通知**：私信提供精确订阅，频道提供一对多发布；同一事件对同一目的地只生成一条投递。
+- **可靠投递**：事件与待投递记录在同一事务中写入；使用持久化队列、全局与单 Chat 限速、429 等待与抖动、有限重试和死信聚合告警。暂停、退订、删除资料或解绑频道会立即取消不再需要的待发送投递，发送前还会再次复核。
+- **管理员工具**：通过 Bot 管理商家、数据源、频道绑定和队列；频道绑定前通过 Telegram 验证 Bot 是否具备发帖权限，失权时自动暂停并告警。
+- **Mini App**：每个 API 请求校验 Telegram `initData` 的签名和时效；支持商家 → 品类 → 商品浏览、当前确认库存展示和订阅管理；允许从 Telegram Web 的 iframe 打开。
+- **部署与发布**：单个 `tgmo` 二进制，支持 `migrate`、`bot`、`worker`、`prune`、`web` 子命令；GitHub Release 提供 Linux `x86_64`/`aarch64` 包、systemd 单元和 `install.sh`。
 
 ## 安装
 
-需要 Linux + systemd、可连接的 PostgreSQL 16、Telegram Bot Token 和至少一个管理员数字 Telegram 用户 ID。发布包不会安装 PostgreSQL。
+需要 Linux + systemd、可连接的 PostgreSQL 16、Telegram Bot Token。管理员数字 Telegram 用户 ID 列表可以留空，但留空时无法使用 Bot 的 `/admin` 命令和频道管理。发布包不会安装 PostgreSQL。
 
 ```bash
 curl -fsSL https://github.com/jacob-bytes/tgmo/releases/latest/download/install.sh -o /tmp/tgmo-install.sh
+# 建议先检查脚本内容
 sudo bash /tmp/tgmo-install.sh
 ```
 
-建议先检查脚本再执行。首次安装且 `/etc/tgmo/tgmo.env` 不存在时，脚本会询问 Token、管理员 ID 和 `DATABASE_URL`，然后安装 systemd 服务、执行数据库迁移并启动 Bot 与 Worker。可选参数：`--with-web`、`--with-prune`、`--version <tag>`。离线包、手动构建、升级与排错见 [M1 运行说明](docs/operations-m1.md#41-一键安装推荐)。
+首次运行且 `/etc/tgmo/tgmo.env` 不存在时，脚本会询问 Bot Token、管理员 ID 和 `DATABASE_URL`，写入 `0600` 的 env 文件，然后创建服务用户、安装 systemd 单元、执行迁移并启动 Bot 与 Worker。已有 env 文件不会被覆盖，但会收紧为 `root:root` + `0600`。
 
-## 要做的事
+可选参数：
 
-- 运营管理员添加、启用、停用商家及其监控数据源。
-- 用户通过 Bot 或 Mini App 订阅商家、品类或具体商品；在 Mini App 中浏览当前确认库存。
-- 系统发现明确的补货变化后，向 Bot 私信或 Telegram 频道发送通知。
-- 可选的 Telegram Mini App 用户端复用同一订阅与投递语义，不承担独立推送通道。
-- 在几千名订阅者的规模下稳定运行，热门通知优先通过频道一对多发布。
-- 默认自托管只需要一个 `tgmo` 二进制和 PostgreSQL，由 systemd 管理。
+```bash
+sudo bash /tmp/tgmo-install.sh --with-web --with-prune
+sudo bash /tmp/tgmo-install.sh --version v0.1.1
+```
 
-## 明确不做
+- `--with-web`：启用 Mini App Web 服务；还需要 HTTPS 反向代理和 BotFather 配置。
+- `--with-prune`：启用每日保留期清理定时器。
+- `--version <tag>`：安装指定 release，默认使用最新普通 release。
 
-- 不自动购买、加购物车、下单或绕过库存限制。
-- 不绕过 Cloudflare、验证码或其他访问控制。
-- 不为每个用户单独抓取商家页面。
-- 不承诺“页面有货就一定能买到”，也不保证所有人都在数秒内收到私信。
-- 不做运营 Web 管理后台、高级筛选、付费广播或多租户 SaaS。
+离线包、手工安装、升级与排错见 [M1 运行说明](docs/operations-m1.md#4-用二进制和-systemd-部署)。
+
+## 开发与测试
+
+需要 Rust 1.85+、PostgreSQL 16 和 `DATABASE_URL`。测试使用独立的 PostgreSQL 测试数据库，不访问真实 Telegram 或第三方商家站点（实时 WHMCS smoke test 默认忽略）。
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
+bash -n install.sh
+```
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
-| [M3 Mini App 实现与运行说明](docs/operations-m3.md) | 当前版本的 Mini App、HTTPS 反向代理、BotFather 配置、API 与测试 |
-| [M2 实现与运行说明](docs/operations-m2.md) | 频道设置、管理员告警、升级、测试和已知限制 |
-| [M1 实现与运行说明](docs/operations-m1.md) | 一键安装、二进制构建、systemd 安装、M1 命令、环境变量和故障排查 |
-| [发布流程](docs/release-process.md) | 版本 tag、GitHub Actions 构建、Release 资产与发布后验证 |
+| [M1 运行说明](docs/operations-m1.md) | 一键安装、二进制构建、systemd、Bot 命令、环境变量和排错 |
+| [M2 实现与运行说明](docs/operations-m2.md) | 频道、管理员告警、升级、测试和已知限制 |
+| [M3 Mini App 实现与运行说明](docs/operations-m3.md) | Mini App、HTTPS 反向代理、BotFather、API 和安全边界 |
+| [发布流程](docs/release-process.md) | 版本 tag、GitHub Actions 构建、Release 资产与发布后校验 |
 | [产品需求与范围](docs/requirements.md) | 角色、功能需求、非功能需求和 MVP 验收条件 |
 | [系统架构](docs/architecture.md) | 组件、运行形态、数据流和系统不变量 |
 | [数据模型](docs/data-model.md) | 核心实体、库存状态机和一致性约束 |
-| [Telegram 投递规范](docs/telegram-delivery.md) | Bot、频道、订阅语义、限速和消息规则 |
-| [路线图](docs/roadmap.md) | 从文档基线到 MVP 的阶段和退出条件 |
-| [待确认问题](docs/open-questions.md) | 许可证、项目名等尚未决定的事项 |
+| [Telegram 投递规范](docs/telegram-delivery.md) | 订阅语义、限速、重试、消息规则和投递约束 |
 | [架构决策记录](docs/adr/README.md) | 已接受的架构决策及权衡 |
-| [AGENTS.md](AGENTS.md) | 人类贡献者与 AI 编码助手都必须遵守的规则 |
+| [待确认问题](docs/open-questions.md) | 许可证、项目名等尚未决定的事项 |
+| [AGENTS.md](AGENTS.md) | 贡献者和 AI 编码助手必须遵守的规则 |
 
-## 已确定的技术方向
+## 已知限制
 
-- 后端：Rust，Tokio；Bot 使用 teloxide，Web/API 使用 axum，数据库访问使用 sqlx。Mini App 前端是编译进二进制的原生 HTML/CSS/JS，没有 Node 构建步骤。
-- 存储：PostgreSQL 是唯一的事实来源，同时承担任务队列和事件 Outbox。
-- 抓取：优先 HTTP 与 HTML 解析；确有必要的动态页面才使用浏览器自动化。
-- Telegram：Bot 私信承担精确订阅，频道承担一对多发布；不使用多个 Bot Token 规避限速。
-- 部署：单个 `tgmo` 二进制 + systemd 单元；当前不提供容器或 Compose 部署。
-- 发布：推送 `v*` tag 触发 GitHub Actions，构建 Linux `x86_64`/`aarch64` 二进制、systemd 单元和 `SHA256SUMS`；`install.sh` 负责校验下载、安装和升级。
-- MVP 不引入 Redis；默认只运行一个 Bot 轮询实例和一个通知发送实例。
-
-## 当前能力（M1 + M2 + M3 Mini App 用户端）
-
-- `tgmo migrate`、`tgmo bot`、`tgmo worker`、`tgmo prune`、`tgmo web` 五个子命令。
-- 共享监控、WHMCS 样例适配器、库存状态机、Bot 私信订阅和持久化投递队列。
-- 管理员绑定频道并通过 Telegram 验证发帖权限；频道按事件去重发布，失权时自动暂停并告警。
-- 数据源持续失败/访问受限、解析降级、频道失权和投递死信进入管理员告警队列。
-- 解绑、退订、暂停、删除资料后的发送前复核；较新补货取代旧待发送补货；过期待发送通知取消。
-- PostgreSQL 迁移、systemd 单元、CI 和自动化测试（含 5,000 条私信队列验证）。
-- GitHub Release 工作流（tag 触发）提供 Linux `x86_64`/`aarch64` 发布包、systemd 单元、校验和与 `install.sh`；CI 会检查安装脚本语法和 `--help` 入口。
-- [deploy/systemd/](deploy/systemd/) 提供 migrate、bot、worker、可选 web 与 prune 定时器；当前不提供容器部署。
-- 可配置保留期的 `tgmo prune` 清理终态历史；`/delete_me` 立即删除个人资料和订阅。
-- 可选 `tgmo web` 提供内置 Telegram Mini App 用户端：每个 API 请求校验 Telegram `initData` 的签名与时效；只查询 PostgreSQL 中的目录和订阅，不抓取商家、不发送 Telegram 消息；未注册用户会看到先发送 `/start` 的提示。
-- 自动化测试覆盖 `initData`、目录与订阅 API、未注册门禁、CSP 和原有 M1/M2 行为（共 62 项通过，另有 1 项 ignored 实时站点 smoke test）。
-- Mini App 部署、HTTPS 反向代理、BotFather 配置、API 和已知限制见 [M3 实现与运行说明](docs/operations-m3.md)；频道设置、升级、测试和未完成项见 [M2 实现与运行说明](docs/operations-m2.md)。
+- 只支持公开、普通 HTTP/HTML 页面；不会绕过 Cloudflare、验证码或其他访问控制，也不提供自动购买或下单。
+- Bot 的命令和回调回复使用进程内限速器和有界并发，但不进入持久 `deliveries` 队列；发送失败或 429 时当前回复可能丢失，需要用户重试。补货通知和管理员告警仍走持久队列。
+- 默认只支持一个 Bot 轮询实例和一个 Worker；没有引入 Redis 或多实例分布式协调。
+- 真实 Telegram 客户端、Telegram Web、真实频道验证、真实 Linux/systemd 主机安装和 HTTPS 反向代理尚未完成自动化端到端验证。
+- 当前只有一个 WHMCS 商品列表适配器，且不解析 JavaScript 动态渲染的商品库存。
 
 ## 许可证
 
-尚未确定。开源许可证、是否限制商业使用由维护者决定；在决定前不应把本项目描述为已经采用某一许可证，也不宜开始接受外部代码贡献。参见[待确认问题](docs/open-questions.md)。
+尚未确定。当前不应把本项目描述为已经采用某一 OSI 开源许可证，也不宜开始接受外部代码贡献；许可证和商业使用限制由维护者决定。参见[待确认问题](docs/open-questions.md)。

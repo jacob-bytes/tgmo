@@ -736,6 +736,84 @@ async fn source_failure_alert_fires_once_when_threshold_is_reached(pool: PgPool)
 }
 
 #[sqlx::test]
+async fn blocked_failure_does_not_repeat_alert_when_threshold_is_reached_later(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (_, _, source_id) = add_merchant(&pool, &config, t0).await;
+    Store::new(pool.clone())
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Blocked,
+        FakeReply::NetworkError,
+        FakeReply::NetworkError,
+        FakeReply::NetworkError,
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+    for at in [0, 61, 182, 423] {
+        monitor
+            .process_one(t0 + Duration::seconds(at))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_alerts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1,
+        "a continuous failure streak must produce exactly one alert"
+    );
+    let alert: (Option<String>, String) =
+        sqlx::query_as("SELECT dedupe_key, message FROM admin_alerts ORDER BY id LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        alert.0.unwrap_or_default().starts_with("source_failure:"),
+        "source failure alerts must carry a per-streak dedupe key"
+    );
+    assert!(alert.1.contains(&format!("数据源：#{source_id}")));
+    assert!(
+        alert.1.contains("连续失败：1 次"),
+        "the original immediate blocked alert is not replaced: {}",
+        alert.1
+    );
+}
+
+#[sqlx::test]
+async fn later_blocked_failure_does_not_repeat_an_alert_sent_at_threshold(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (_, _, _) = add_merchant(&pool, &config, t0).await;
+    Store::new(pool.clone())
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::NetworkError,
+        FakeReply::NetworkError,
+        FakeReply::NetworkError,
+        FakeReply::Blocked,
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+    for at in [0, 61, 182, 423] {
+        monitor
+            .process_one(t0 + Duration::seconds(at))
+            .await
+            .unwrap();
+    }
+    let alerts: Vec<(Option<String>, String)> =
+        sqlx::query_as("SELECT dedupe_key, message FROM admin_alerts ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(alerts.len(), 1, "alerts: {alerts:?}");
+    assert!(alerts[0].1.contains("连续失败：3 次"));
+}
+
+#[sqlx::test]
 async fn blocked_source_alerts_immediately_without_waiting_for_threshold(pool: PgPool) {
     let config = test_config();
     let t0 = now();

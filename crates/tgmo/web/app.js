@@ -399,6 +399,13 @@
         href,
         target: '_blank',
         rel: 'noopener noreferrer',
+        onclick: (event) => {
+          const url = safeHttpUrl(href);
+          if (url && tg && typeof tg.openLink === 'function') {
+            event.preventDefault();
+            tg.openLink(url);
+          }
+        },
       },
       icon(iconName),
       el('span', { class: 'btn-label', text: label }),
