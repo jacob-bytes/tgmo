@@ -53,7 +53,7 @@ sudo systemctl start tgmo-web.service  # 可选，仅启用 Mini App 时
 
 如果迁移失败，不要继续启动服务；先修复数据库连接或权限，再重新执行 `sudo systemctl restart tgmo-migrate.service`。
 
-也可以重新运行新版 Release 的 `install.sh` 升级：它会在校验发布包后停止已有 TGMO 服务、替换二进制、重启迁移服务，并在成功后恢复 Bot/Worker 以及之前已启用的 Web/prune 状态；已有 `/etc/tgmo/tgmo.env` 不会被覆盖。维护者发布步骤见 [release-process.md](release-process.md)。
+也可以重新运行新版 Release 的 `install.sh --upgrade` 升级：它要求目标版本严格高于当前版本，在校验发布包后停止已有 TGMO 服务、替换二进制、重启迁移服务，并在成功后恢复 Bot/Worker 以及之前已启用的 Web/prune 状态；已有 `/etc/tgmo/tgmo.env` 不会被覆盖。维护者发布步骤见 [release-process.md](release-process.md)，升级前检查、版本规则、跨版本升级和回滚限制见 [升级指南](upgrading.md)。
 
 本地 Cargo 运行时使用：
 

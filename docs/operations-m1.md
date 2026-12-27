@@ -65,12 +65,15 @@ sudo bash /tmp/tgmo-install.sh
 ```bash
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
 sudo bash /tmp/tgmo-install.sh --version v0.1.1   # 替换为实际 tag
+sudo bash /tmp/tgmo-install.sh --upgrade
+sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 ```
 
-- `--with-web`：启用 `tgmo-web.service`。还需要 HTTPS 反向代理和 BotFather 配置，见 [operations-m3.md](operations-m3.md)。
+- `--upgrade`：显式升级已有安装，默认升级到最新普通 release，也可以配合 `--version <tag>` 指定目标；目标版本必须严格高于当前已安装版本，同版本重装和降级会被拒绝，见 [升级指南](upgrading.md)。
+- `--with-web`：启用 `tgmo-web.service`。Mini App 的 HTML/JS/CSS 已嵌入同一个 `tgmo` 二进制，此参数只启用并启动服务，不会安装额外的 Web 文件；还需要 HTTPS 反向代理和 BotFather 配置，见 [operations-m3.md](operations-m3.md)。
 - `--with-prune`：启用每天运行的 `tgmo-prune.timer`。
 - `--version <tag>`：安装指定 release；默认使用 GitHub 的最新普通 release，预发布 tag 需要显式指定。
-- 重复运行脚本可作为升级流程；它会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。没有终端且 env 文件不存在时，脚本在修改系统前退出。
+- 升级已有安装推荐使用 `--upgrade`；它会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。不带 `--upgrade` 的重复运行仍按安装/重装处理，不执行严格升级版本比较。没有终端且 env 文件不存在时，脚本在修改系统前退出。完整说明见 [升级指南](upgrading.md)。
 
 离线或先校验再安装：
 
@@ -213,6 +216,8 @@ cargo run -p tgmo -- web
 ```
 
 `/admin disable` 会停止监控并停止创建新投递；历史订阅保留，重新启用后可恢复匹配。它不等同于删除订阅。
+
+添加商家的参数规则、当前支持的 WHMCS 商品列表 HTML 结构、默认抓取设置和常见错误见 [添加商家与数据源](adding-merchants.md)。
 
 ## 7. 关键环境变量
 

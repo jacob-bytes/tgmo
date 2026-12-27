@@ -12,14 +12,16 @@ SERVICE_GROUP="tgmo"
 
 WITH_WEB=0
 WITH_PRUNE=0
+UPGRADE=0
 VERSION=""
 WORK_DIR=""
 STAGED_ENV=""
 PKG_DIR=""
 PKG_VERSION=""
+CURRENT_VERSION=""
 NEW_BIN=""
 
-usage() {
+function usage() {
     cat <<'EOF'
 TGMO one-click installer for Linux + systemd
 
@@ -28,8 +30,17 @@ Usage:
   sudo bash install.sh [options]
 
 Options:
-  --version <tag>  Install a specific GitHub release tag; default is latest.
-  --with-web       Enable and start the optional Mini App web service.
+  --version <tag>  Install or upgrade to a specific GitHub release tag;
+                   default is the latest stable release.
+  --upgrade        Upgrade an existing installation. The target defaults to
+                   the latest stable release and can be selected with
+                   --version <tag>; it must be strictly newer than the
+                   installed version. Downgrades and same-version reinstalls
+                   are rejected.
+  --with-web       Enable and start tgmo-web.service. The Mini App HTML, JS,
+                   and CSS are embedded in the tgmo binary; --with-web only
+                   enables the service. HTTPS reverse proxy and BotFather
+                   configuration are still required.
   --with-prune     Enable and start the daily retention prune timer.
   -h, --help       Show this help.
 
@@ -38,23 +49,29 @@ extracted release package. It verifies SHA256SUMS, creates the tgmo service
 user, installs the binary and systemd units, asks for required settings when
 /etc/tgmo/tgmo.env does not exist, runs the migration service, and starts the
 Bot and Worker. PostgreSQL is not installed by this script.
+
+The Mini App is served by `tgmo web` from the installed binary; no separate
+web assets or Node build are installed. tgmo-web.service listens on
+TGMO_WEB_BIND (default 127.0.0.1:8080) and is not exposed to the internet by
+this script. TGMO_ADMIN_IDS may be left empty, but /admin commands require at
+least one configured administrator.
 EOF
 }
 
-log() {
+function log() {
     printf '==> %s\n' "$*"
 }
 
-warn() {
+function warn() {
     printf 'WARNING: %s\n' "$*" >&2
 }
 
-die() {
+function die() {
     printf 'ERROR: %s\n' "$*" >&2
     exit 1
 }
 
-cleanup() {
+function cleanup() {
     if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
         rm -rf -- "$WORK_DIR"
     fi
@@ -73,6 +90,10 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || die "--version requires a release tag"
             VERSION="$2"
             shift 2
+            ;;
+        --upgrade)
+            UPGRADE=1
+            shift
             ;;
         --with-web)
             WITH_WEB=1
@@ -122,7 +143,7 @@ if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ]; then
     [[ "$VERSION" =~ ^v[0-9A-Za-z._-]+$ ]] || die "invalid release tag: $VERSION"
 fi
 
-fetch() {
+function fetch() {
     local url="$1" output="$2"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$output" \
@@ -135,7 +156,7 @@ fetch() {
     fi
 }
 
-read_env_value() {
+function read_env_value() {
     local key="$1" file="$2" line value
     line="$(grep -m1 -E "^[[:space:]]*${key}=" "$file" 2>/dev/null || true)"
     if [ -z "$line" ]; then
@@ -158,7 +179,7 @@ read_env_value() {
     printf '%s' "$value"
 }
 
-set_env_value() {
+function set_env_value() {
     local key="$1" value="$2" file="$3" tmp
     value="${value//\\/\\\\}"
     value="${value//\"/\\\"}"
@@ -186,7 +207,7 @@ set_env_value() {
     mv -- "$tmp" "$file"
 }
 
-validate_env_file() {
+function validate_env_file() {
     local token admin_ids database_url
     token="$(read_env_value TELEGRAM_BOT_TOKEN "$ENV_FILE")"
     admin_ids="$(read_env_value TGMO_ADMIN_IDS "$ENV_FILE" | tr -d '[:space:]')"
@@ -227,6 +248,129 @@ validate_env_file() {
         die "DATABASE_URL in ${ENV_FILE} must not contain whitespace"
     fi
 }
+
+function installed_version() {
+    [ -x "$INSTALL_BIN" ] || return 1
+    local output
+    output="$("$INSTALL_BIN" --version 2>/dev/null)" || return 1
+    output="${output##* }"
+    [ -n "$output" ] || return 1
+    printf '%s\n' "$output"
+}
+
+function validate_semver_version() {
+    local version="$1"
+    version="${version#v}"
+    local core="${version%%-*}"
+    [[ "$core" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    if [ "$core" = "$version" ]; then
+        return 0
+    fi
+    local pre="${version#*-}"
+    [ -n "$pre" ] || return 1
+    local IFS=.
+    local -a identifiers
+    read -r -a identifiers <<< "$pre"
+    local identifier
+    for identifier in "${identifiers[@]}"; do
+        [[ "$identifier" =~ ^[0-9A-Za-z-]+$ ]] || return 1
+    done
+    return 0
+}
+
+function version_is_newer() {
+    local LC_ALL=C
+    local current="$1" target="$2"
+    current="${current#v}"
+    target="${target#v}"
+    local current_core="${current%%-*}"
+    local target_core="${target%%-*}"
+    local current_pre="" target_pre=""
+    if [ "$current_core" != "$current" ]; then
+        current_pre="${current#*-}"
+    fi
+    if [ "$target_core" != "$target" ]; then
+        target_pre="${target#*-}"
+    fi
+
+    local IFS=.
+    local -a current_parts target_parts
+    read -r -a current_parts <<< "$current_core"
+    read -r -a target_parts <<< "$target_core"
+    local i current_number target_number
+    for i in 0 1 2; do
+        current_number=$((10#${current_parts[$i]:-0}))
+        target_number=$((10#${target_parts[$i]:-0}))
+        if [ "$target_number" -gt "$current_number" ]; then
+            return 0
+        fi
+        if [ "$target_number" -lt "$current_number" ]; then
+            return 1
+        fi
+    done
+
+    if [ -z "$current_pre" ] && [ -z "$target_pre" ]; then
+        return 1
+    fi
+    if [ -z "$current_pre" ]; then
+        return 1
+    fi
+    if [ -z "$target_pre" ]; then
+        return 0
+    fi
+
+    local -a current_ids target_ids
+    IFS=. read -r -a current_ids <<< "$current_pre"
+    IFS=. read -r -a target_ids <<< "$target_pre"
+    local count="${#current_ids[@]}"
+    if [ "${#target_ids[@]}" -gt "$count" ]; then
+        count="${#target_ids[@]}"
+    fi
+    local current_id target_id current_num target_num
+    for ((i = 0; i < count; i++)); do
+        current_id="${current_ids[$i]:-}"
+        target_id="${target_ids[$i]:-}"
+        if [ -z "$current_id" ]; then
+            return 0
+        fi
+        if [ -z "$target_id" ]; then
+            return 1
+        fi
+        if [[ "$current_id" =~ ^[0-9]+$ && "$target_id" =~ ^[0-9]+$ ]]; then
+            current_num=$((10#$current_id))
+            target_num=$((10#$target_id))
+            if [ "$target_num" -gt "$current_num" ]; then
+                return 0
+            fi
+            if [ "$target_num" -lt "$current_num" ]; then
+                return 1
+            fi
+        elif [[ "$current_id" =~ ^[0-9]+$ ]]; then
+            # Numeric identifiers have lower precedence than non-numeric ones.
+            return 0
+        elif [[ "$target_id" =~ ^[0-9]+$ ]]; then
+            return 1
+        else
+            if [[ "$target_id" > "$current_id" ]]; then
+                return 0
+            fi
+            if [[ "$target_id" < "$current_id" ]]; then
+                return 1
+            fi
+        fi
+    done
+    return 1
+}
+
+CURRENT_VERSION=""
+if [ "$UPGRADE" = "1" ]; then
+    [ -x "$INSTALL_BIN" ] \
+        || die "--upgrade requires an existing installation at ${INSTALL_BIN}; omit --upgrade for a fresh install"
+    CURRENT_VERSION="$(installed_version)" \
+        || die "cannot determine the installed TGMO version from ${INSTALL_BIN} --version"
+    validate_semver_version "$CURRENT_VERSION" \
+        || die "cannot compare installed TGMO version '${CURRENT_VERSION}' (expected X.Y.Z or X.Y.Z-prerelease)"
+fi
 
 log "Checking the TGMO release package"
 
@@ -277,6 +421,16 @@ if [ -f "${PKG_DIR}/VERSION" ]; then
 fi
 if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && [ -n "$PKG_VERSION" ] && [ "$VERSION" != "$PKG_VERSION" ]; then
     die "release package is ${PKG_VERSION}, but --version requested ${VERSION}"
+fi
+
+if [ "$UPGRADE" = "1" ]; then
+    [ -n "$PKG_VERSION" ] || die "the release package has no VERSION file; cannot verify the upgrade target"
+    validate_semver_version "$PKG_VERSION" \
+        || die "cannot compare target TGMO version '${PKG_VERSION}' (expected X.Y.Z or X.Y.Z-prerelease)"
+    if ! version_is_newer "$CURRENT_VERSION" "$PKG_VERSION"; then
+        die "upgrade target ${PKG_VERSION} must be strictly newer than the installed version ${CURRENT_VERSION}; downgrades and same-version reinstalls are rejected with --upgrade"
+    fi
+    log "Upgrading TGMO ${CURRENT_VERSION} -> ${PKG_VERSION}"
 fi
 
 log "Using TGMO ${PKG_VERSION:-release package} for ${ARCH}"

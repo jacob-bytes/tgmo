@@ -11,6 +11,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
@@ -30,13 +31,21 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
+      - name: Check installer script and upgrade version rules
+        run: |
+          bash -n install.sh
+          ./install.sh --help >/dev/null
+          bash tests/install_version_compare.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run unit tests
+        run: cargo test --locked --workspace --bins --lib
+      - name: Run full test suite
+        run: cargo test --locked --workspace --all-targets
 
   build:
     name: Build linux-${{ matrix.arch }}
@@ -140,6 +149,13 @@ jobs:
           ```bash
           curl -fsSL https://github.com/__REPO__/releases/download/__TAG__/install.sh -o /tmp/tgmo-install.sh
           sudo bash /tmp/tgmo-install.sh --version __TAG__
+          ```
+
+          To upgrade an existing installation, use `--upgrade` instead of a fresh install; it defaults to the latest stable release and rejects same-version reinstalls and downgrades:
+
+          ```bash
+          sudo bash /tmp/tgmo-install.sh --upgrade
+          sudo bash /tmp/tgmo-install.sh --upgrade --version __TAG__
           ```
 
           Optional flags: `--with-web` (Mini App) and `--with-prune` (daily cleanup timer).

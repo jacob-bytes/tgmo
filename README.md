@@ -47,6 +47,7 @@ sudo bash /tmp/tgmo-install.sh
 | 参数 | 作用 | 默认行为 |
 |---|---|---|
 | 无参数 | 下载并校验最新普通 release，安装/升级 Bot 与 Worker | 必须提供 Postgres、Token 和 env 配置；迁移成功后启动核心服务 |
+| `--upgrade` | 显式升级已有安装；默认升级到最新普通 release，也可配合 `--version` 指定目标 | 目标版本必须严格高于已安装版本；同版本重装和降级会被拒绝；需已有安装 |
 | `--with-web` | 额外启用并启动 `tgmo-web.service`，提供 Mini App 页面和 API | 默认不启用；需要另行配置 HTTPS 反向代理和 BotFather |
 | `--with-prune` | 额外启用并启动 `tgmo-prune.timer`，每天按保留期清理终态历史 | 默认不启用 |
 | `--version <tag>` | 安装指定发布版本，例如 `v0.1.1`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
@@ -77,6 +78,28 @@ Mini App 的 HTML、JavaScript 和 CSS 位于仓库的 [crates/tgmo/web/](crates
 因此，`--with-web` 不是“自动生成一个可访问的网站”，而是“启用发布二进制中已经内置的 Mini App 服务”。Web 进程只读取 PostgreSQL 中的目录和订阅，并校验 Telegram `initData`；它不抓取商家页面，也不代替 Bot/Worker 发送通知。
 
 离线包、手工安装、升级与排错见 [M1 运行说明](docs/operations-m1.md#4-用二进制和-systemd-部署)。
+
+## 升级
+
+`install.sh` 同时提供升级能力：重新运行**新版本 Release 中的安装器**，并加上 `--upgrade`，不需要单独的升级命令。`--upgrade` 会要求目标版本严格高于已安装版本，不能升级到更低版本或同版本重装。
+
+升级到最新普通版本：
+
+```bash
+curl -fsSL https://github.com/jacob-bytes/tgmo/releases/latest/download/install.sh \
+  -o /tmp/tgmo-install.sh
+sudo bash /tmp/tgmo-install.sh --upgrade
+```
+
+升级到指定版本：
+
+```bash
+sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
+```
+
+升级会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态，停止旧服务、替换二进制和 systemd 单元、执行数据库迁移，再启动服务。升级前请先备份数据库并查看目标版本 release notes；迁移失败时不会自动回退旧二进制或数据库。
+
+数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本只有 `v0.1.0` 和 `v0.1.1`，尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
 
 ## Telegram Bot 与频道配置
 
@@ -145,6 +168,50 @@ Bot 重新通过验证后才会恢复发布。频道成员由 Telegram 管理，
 
 如果启用了 `--with-web`，Mini App 的 BotFather 配置（`/newapp`、菜单按钮等）见 [M3 运行说明](docs/operations-m3.md#5-botfather-配置)。
 
+## 添加商家
+
+商家通过管理员 Bot 私聊添加。当前只支持 `whmcs` 适配器，并且只接受公开、无需登录、符合支持结构的商品列表页面。
+
+1. 确认你是 `TGMO_ADMIN_IDS` 中的管理员，并已私聊 Bot 发送 `/start`。
+2. 找到包含商品列表的公开页面，例如 `https://shop.example.com/store`。
+3. 发送添加命令：
+
+   ```text
+   /admin add_whmcs <slug> <url> <显示名称...>
+   ```
+
+   例如：
+
+   ```text
+   /admin add_whmcs kumo https://shop.example.com/store Kumo Cloud
+   ```
+
+   `slug` 是唯一的短标识（小写字母、数字、连字符，1–63 个字符），`url` 必须是公网 `http://` 或 `https://` 地址，显示名称可以包含空格。
+
+4. 查看结果：
+
+   ```text
+   /admin merchants
+   /admin sources
+   ```
+
+   添加命令只创建商家和一个初始数据源，不会同步抓取页面；Worker 首次轮询后才知道页面是否能解析。第一次成功轮询只建立库存基线，不会发送补货通知。
+
+5. 需要频道通知时，用商家 ID 绑定频道：
+
+   ```text
+   /admin bind_channel -1001234567890 merchant <商家ID>
+   ```
+
+停用和重新启用商家：
+
+```text
+/admin disable <slug>
+/admin enable <slug>
+```
+
+当前没有通过 Bot 修改 URL、删除商家或为同一商家添加第二个数据源的命令。完整的参数规则、支持的 WHMCS HTML 结构、默认轮询设置和失败排查见 [添加商家与数据源](docs/adding-merchants.md)。
+
 ## 开发与测试
 
 需要 Rust 1.85+、PostgreSQL 16 和 `DATABASE_URL`。测试使用独立的 PostgreSQL 测试数据库，不访问真实 Telegram 或第三方商家站点（实时 WHMCS smoke test 默认忽略）。
@@ -152,14 +219,18 @@ Bot 重新通过验证后才会恢复发布。频道成员由 Telegram 管理，
 ```bash
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --bins --lib
 cargo test --locked --workspace --all-targets
 bash -n install.sh
+bash tests/install_version_compare.sh
 ```
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
+| [升级指南](docs/upgrading.md) | 新版安装器升级、备份、迁移失败、跨版本升级和回滚限制 |
+| [添加商家与数据源](docs/adding-merchants.md) | `/admin add_whmcs` 参数、WHMCS 页面结构、验证与排错 |
 | [M1 运行说明](docs/operations-m1.md) | 一键安装、二进制构建、systemd、Bot 命令、环境变量和排错 |
 | [M2 实现与运行说明](docs/operations-m2.md) | 频道、管理员告警、升级、测试和已知限制 |
 | [M3 Mini App 实现与运行说明](docs/operations-m3.md) | Mini App、HTTPS 反向代理、BotFather、API 和安全边界 |
