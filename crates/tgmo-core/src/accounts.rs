@@ -1,0 +1,299 @@
+//! Authorization and operator-facing account/subscription operations.
+
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+use url::Url;
+
+use crate::{
+    adapters::AdapterRegistry,
+    config::Config,
+    domain::SubscriptionTarget,
+    http::validate_source_url,
+    store::{MerchantSummary, QueueStats, SourceSummary, Store, SubscriptionItem},
+};
+
+#[derive(Clone)]
+pub struct AccountsService {
+    store: Store,
+    adapters: AdapterRegistry,
+    admin_user_ids: HashSet<i64>,
+    allow_private_hosts: bool,
+    source_defaults: crate::config::SourceDefaults,
+}
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("administrator permission required")]
+    Unauthorized,
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("{0}")]
+    AlreadyExists(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+impl AccountsService {
+    pub fn new(store: Store, config: &Config) -> Self {
+        Self {
+            store,
+            adapters: AdapterRegistry::builtin(),
+            admin_user_ids: config.admin_user_ids.clone(),
+            allow_private_hosts: config.fetch.allow_private_hosts,
+            source_defaults: config.source_defaults.clone(),
+        }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn adapters(&self) -> &AdapterRegistry {
+        &self.adapters
+    }
+
+    pub fn is_admin(&self, telegram_user_id: i64) -> bool {
+        self.admin_user_ids.contains(&telegram_user_id)
+    }
+
+    pub fn ensure_admin(&self, telegram_user_id: i64) -> Result<(), ServiceError> {
+        if self.is_admin(telegram_user_id) {
+            Ok(())
+        } else {
+            Err(ServiceError::Unauthorized)
+        }
+    }
+
+    pub async fn list_subscriptions(
+        &self,
+        telegram_user_id: i64,
+    ) -> Result<Vec<SubscriptionItem>, ServiceError> {
+        self.store
+            .list_subscriptions(telegram_user_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn subscribe(
+        &self,
+        telegram_user_id: i64,
+        target: SubscriptionTarget,
+        now: DateTime<Utc>,
+    ) -> Result<i64, ServiceError> {
+        if !self
+            .store
+            .target_available(target)
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::NotFound(
+                "subscription target is missing or disabled".to_owned(),
+            ));
+        }
+        self.store
+            .add_subscription(telegram_user_id, target, now)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn set_subscription_enabled(
+        &self,
+        telegram_user_id: i64,
+        subscription_id: i64,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        let updated = self
+            .store
+            .set_subscription_enabled(telegram_user_id, subscription_id, enabled, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if updated {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(
+                "subscription was not found for this user".to_owned(),
+            ))
+        }
+    }
+
+    pub async fn delete_subscription(
+        &self,
+        telegram_user_id: i64,
+        subscription_id: i64,
+    ) -> Result<(), ServiceError> {
+        let deleted = self
+            .store
+            .delete_subscription(telegram_user_id, subscription_id)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if deleted {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(
+                "subscription was not found for this user".to_owned(),
+            ))
+        }
+    }
+
+    pub async fn delete_user(&self, telegram_user_id: i64) -> Result<bool, ServiceError> {
+        self.store
+            .delete_user(telegram_user_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn admin_add_whmcs(
+        &self,
+        actor_user_id: i64,
+        slug: &str,
+        name: &str,
+        url: &str,
+        label: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+
+        let slug = slug.trim().to_ascii_lowercase();
+        validate_slug(&slug)?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 200 {
+            return Err(ServiceError::InvalidInput(
+                "merchant name must be between 1 and 200 characters".to_owned(),
+            ));
+        }
+        let label = label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or("主商品列表");
+        if label.chars().count() > 200 {
+            return Err(ServiceError::InvalidInput(
+                "source label must be at most 200 characters".to_owned(),
+            ));
+        }
+        if !self.adapters.is_supported("whmcs") {
+            return Err(ServiceError::Internal(anyhow::anyhow!(
+                "whmcs adapter is not registered"
+            )));
+        }
+
+        let mut url = Url::parse(url.trim())
+            .map_err(|err| ServiceError::InvalidInput(format!("invalid source URL: {err}")))?;
+        url.set_fragment(None);
+        validate_source_url(&url, self.allow_private_hosts)
+            .await
+            .map_err(|err| ServiceError::InvalidInput(err.to_string()))?;
+
+        if self
+            .store
+            .merchant_exists(&slug)
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::AlreadyExists(format!(
+                "merchant slug already exists: {slug}"
+            )));
+        }
+
+        let merchant_id = self
+            .store
+            .admin_add_whmcs_merchant(
+                actor_user_id,
+                &slug,
+                name,
+                url.as_str(),
+                label,
+                &self.source_defaults,
+                now,
+            )
+            .await
+            .map_err(ServiceError::Internal)?;
+        Ok(merchant_id)
+    }
+
+    pub async fn admin_set_merchant_enabled(
+        &self,
+        actor_user_id: i64,
+        slug: &str,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        let slug = slug.trim().to_ascii_lowercase();
+        validate_slug(&slug)?;
+        let updated = self
+            .store
+            .admin_set_merchant_enabled(actor_user_id, &slug, enabled, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if updated.is_some() {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(format!(
+                "merchant not found: {slug}"
+            )))
+        }
+    }
+
+    pub async fn admin_list_merchants(
+        &self,
+        actor_user_id: i64,
+    ) -> Result<Vec<MerchantSummary>, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        self.store
+            .list_merchants_for_admin()
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn admin_source_health(
+        &self,
+        actor_user_id: i64,
+    ) -> Result<Vec<SourceSummary>, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        self.store.list_source_health().await.map_err(Into::into)
+    }
+
+    pub async fn admin_queue_stats(&self, actor_user_id: i64) -> Result<QueueStats, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        self.store.queue_stats().await.map_err(Into::into)
+    }
+}
+
+fn validate_slug(slug: &str) -> Result<(), ServiceError> {
+    let valid_length = (1..=63).contains(&slug.len());
+    let mut characters = slug.chars();
+    let valid_start = characters
+        .next()
+        .map(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
+        .unwrap_or(false);
+    let valid_rest = characters.all(|character| {
+        character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+    });
+    if valid_length && valid_start && valid_rest {
+        Ok(())
+    } else {
+        Err(ServiceError::InvalidInput(
+            "slug must be 1-63 lowercase letters, digits, or hyphens and start with a letter or digit"
+                .to_owned(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_slug;
+
+    #[test]
+    fn slugs_are_restricted() {
+        assert!(validate_slug("boil").is_ok());
+        assert!(validate_slug("merchant-2").is_ok());
+        assert!(validate_slug("Bad").is_err());
+        assert!(validate_slug("-bad").is_err());
+        assert!(validate_slug("has space").is_err());
+    }
+}

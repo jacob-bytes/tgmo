@@ -1,0 +1,183 @@
+# M1 实现与运行说明
+
+> 状态：M1 纵向切片已实现，2026-12-27 通过自动化测试。M1 不是完整的 M2 MVP：目前只有 Bot 私信投递，尚未实现频道发布。
+
+## 1. M1 已实现
+
+- Rust Cargo workspace：`tgmo-core`（领域、抓取、存储、监控、投递）和 `tgmo`（CLI、teloxide Bot、Worker、真实 Telegram Sender）。
+- 单二进制子命令：`tgmo migrate`、`tgmo bot`、`tgmo worker`。
+- PostgreSQL 初始迁移：商家、数据源、商品、商品状态、用户、订阅、补货事件、投递和后台审计。
+- `whmcs` 适配器，支持样例站点使用的 `.tt-single-product` / `.qty` 列表结构；未知页面结构是解析失败，缺库存字段是 `unknown`。
+- 共享抓取调度：到期领取、数据源租约、失败退避、成功后的间隔与抖动、每域名请求间隔、robots.txt 检查、手动重定向和 SSRF 防护。
+- 库存状态机：首次基线、未知不改状态、缺货/有货去重、可配置确认次数和补货冷却。
+- Bot 私信订阅、暂停、恢复、取消、删除资料；管理员添加、启用和停用受支持的商家。
+- 持久化投递队列：全局限速、单聊间隔、`429 retry_after`、有限重试、不可达用户处理、租约恢复、发送前订阅复核。
+- 发送前过期判断；同一商品的较新补货会取代同一目的地尚未发送的旧补货。
+- 管理诊断：`/admin merchants`、`/admin sources`、`/admin queue`。
+- Docker Compose、镜像构建文件、环境变量样例和 CI 配置。
+
+真实站点方面，已用公开的 BOIL 台湾住宅 VPS 列表页做过一次本地 live smoke test，适配器能解析出多个商品；该测试被标记为 ignored，不会让 CI 依赖真实站点。
+
+自动化测试不连接真实 Telegram：通过 `MessageSender` 边界使用内存模拟实现，覆盖限速、重试、封禁、取消和租约恢复。真实 Bot Token 仍需要维护者做一次手工联调。
+
+## 2. M1 明确尚未包含
+
+- Telegram 频道绑定、频道发布、频道失权诊断（M2）。
+- 数据源或频道异常时主动私信提醒管理员（M2；目前管理员主动查看诊断）。
+- Mini App、管理后台、图片或按钮式通知模板。
+- 管理员添加第二个数据源、修改轮询间隔、单独停用数据源或彻底删除商家。当前 `/admin add_whmcs` 会创建一个初始品类数据源；移除商家目前以停用表示。
+- 浏览器抓取。当前只支持普通 HTTP/HTML 适配器。
+- 每用户命令速率限制、分布式多 Notifier 限速。
+- 许可证选择。
+
+## 3. 前置条件
+
+- Rust 1.85 或更新版本；本仓库使用 Rust 2024 edition。
+- PostgreSQL 16 或更新版本。
+- 一个从 @BotFather 获取的 Telegram Bot Token。
+- 运营者自己的 Telegram 数字用户 ID。用户名会变化，不能用于管理员鉴权。
+- 可选：Docker 与 Docker Compose v2。
+
+## 4. 用 Docker Compose 运行
+
+```bash
+cp .env.example .env
+# 编辑 .env：至少替换 TELEGRAM_BOT_TOKEN、TGMO_ADMIN_IDS、POSTGRES_PASSWORD
+docker compose up --build -d
+docker compose logs -f migrate bot worker
+```
+
+Compose 包含四个服务：
+
+- `postgres`：PostgreSQL 16，数据存放在命名卷 `tgmo-postgres`，端口只绑定到 `127.0.0.1`。
+- `migrate`：同一应用镜像执行 `tgmo migrate`。
+- `bot`：等待迁移成功后运行 Bot。
+- `worker`：等待迁移成功后运行共享监控和通知发送。
+
+`.env.example` 中的 `DATABASE_URL` 使用 `127.0.0.1`，便于本机直接运行 Cargo；Compose 服务内的应用环境会改用 `postgres` 服务名，不需要手改这两个位置。
+
+`bot` 和 `worker` 使用同一个 Bot Token。只有 `bot` 进程接收 Telegram 更新，`worker` 只负责发送，不调用 `getUpdates`。不要额外启动第二个 Bot 轮询进程。
+
+## 5. 用 Cargo 本地运行
+
+先启动 PostgreSQL。可以直接使用 Compose 的数据库服务：
+
+```bash
+cp .env.example .env
+# 编辑 Token、管理员 ID 和密码
+docker compose up -d postgres
+```
+
+然后在不同的终端执行：
+
+```bash
+cargo run -p tgmo -- migrate
+cargo run -p tgmo -- bot
+cargo run -p tgmo -- worker
+```
+
+应用会用 `dotenvy` 读取项目根目录的 `.env`。`migrate`、`bot` 和 `worker` 都需要可连接的 PostgreSQL；`bot` 与 `worker` 还需要 `TELEGRAM_BOT_TOKEN`。
+
+如果 PostgreSQL 不在本机，修改 `.env` 的 `DATABASE_URL`。数据库用户需要能执行初始迁移；应用运行账号不需要数据库超级用户权限。
+
+## 6. 首次使用
+
+1. 用配置进 `TGMO_ADMIN_IDS` 的 Telegram 账号私聊 Bot，发送 `/start`。
+2. 发送 `/admin add_whmcs boil https://cloud.boil.network/store/taiwan-home-broadband BOIL`。只有已注册的 `whmcs` 适配器可用于新商家。
+3. 发送 `/admin sources` 查看数据源健康和最近成功时间。
+4. Worker 领取到期数据源后，匹配的补货事件会进入投递队列；发送前再次确认用户仍订阅且目的地可达。
+5. 用户发送 `/browse`，通过按钮订阅商家、品类或商品；也可以使用 `/subscribe`、`/subscriptions`、`/pause`、`/resume` 和 `/unsubscribe`。
+6. 管理员使用 `/admin queue` 查看 pending / sending / dead / canceled 数量。
+
+管理命令：
+
+```text
+/admin add_whmcs <slug> <url> <显示名称...>
+/admin enable <slug>
+/admin disable <slug>
+/admin merchants
+/admin sources
+/admin queue
+```
+
+`/admin disable` 会停止监控并停止创建新投递；历史订阅保留，重新启用后可恢复匹配。它不等同于删除订阅。
+
+## 7. 关键环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `DATABASE_URL` | 无，必填 | PostgreSQL 连接串 |
+| `TELEGRAM_BOT_TOKEN` | 无，`bot`/`worker` 必填 | 不写入仓库；生产环境用密钥注入 |
+| `TGMO_ADMIN_IDS` | 空 | 逗号分隔的数字 Telegram 用户 ID；空表示没有管理员，不会被猜测为“所有人都是管理员” |
+| `TGMO_FETCH_TIMEOUT_SECONDS` | 25 | 单次 HTTP 请求超时 |
+| `TGMO_MAX_RESPONSE_BYTES` | 2097152 | 响应体上限 |
+| `TGMO_FETCH_DOMAIN_INTERVAL_MS` | 1000 | 同一 host 的请求最小间隔 |
+| `TGMO_RESPECT_ROBOTS` | true | 是否检查 robots.txt |
+| `TGMO_ROBOTS_TTL_SECONDS` | 3600 | robots.txt 缓存时长 |
+| `TGMO_ALLOW_PRIVATE_FETCH_HOSTS` | false | **仅用于本地测试**；设为 true 会允许访问回环、内网和链路本地目标，生产环境不要开启 |
+| `TGMO_NOTIFIER_MIN_INTERVAL_MS` | 40 | 全局发送间隔；低于 Telegram 实际限制会被 429 纠正 |
+| `TGMO_NOTIFIER_PER_CHAT_INTERVAL_MS` | 1100 | 同一私聊的最小发送间隔 |
+| `TGMO_NOTIFIER_LEASE_SECONDS` | 120 | 发送中投递的租约 |
+| `TGMO_NOTIFIER_MAX_ATTEMPTS` | 6 | 包括 429 和普通失败的总尝试上限 |
+| `TGMO_NOTIFIER_MAX_AGE_SECONDS` | 1800 | 超过此年龄的未发送补货直接取消（0 表示关闭年龄检查） |
+| `TGMO_RETRY_BASE_SECONDS` | 2 | 可重试失败的指数退避基数 |
+| `TGMO_NOTIFIER_IDLE_MS` | 500 | 队列为空时的轮询等待 |
+| `TGMO_SOURCE_LEASE_SECONDS` | 300 | 数据源抓取租约，用于崩溃恢复 |
+| `TGMO_WORKER_IDLE_MS` | 1000 | 没有到期数据源时的轮询等待 |
+| `TGMO_DEFAULT_INTERVAL_SECONDS` | 60 | 新数据源检查间隔 |
+| `TGMO_DEFAULT_JITTER_SECONDS` | 15 | 新数据源抖动；必须不大于间隔 |
+| `TGMO_DEFAULT_CONFIRMATIONS` | 1 | 新数据源状态切换所需连续确认次数（1–5） |
+| `TGMO_DEFAULT_COOLDOWN_SECONDS` | 300 | 新数据源补货通知冷却时间 |
+| `TGMO_USER_AGENT` / `TGMO_ROBOTS_AGENT` | 内置值 | 抓取 User-Agent 和 robots agent 名 |
+
+运行期修改默认轮询参数不会自动改写已存在数据源。M1 的 Bot 管理命令不提供修改间隔的入口，需要等待后续管理功能或直接编写受审计的数据库迁移/管理脚本。
+
+## 8. 队列和重试语义
+
+- 监控与发送都在 `worker` 进程中，但共享 PostgreSQL 持久队列；Bot 进程不发送补货通知。
+- 发送器逐个领取并发送，不创建无界内存任务队列。同一时刻只有一个默认 Notifier 实例。
+- 补货事件与投递记录在同一事务提交。同一事件对同一目的地有唯一约束。
+- 同商品有更新补货时，较旧且尚未发送的投递会被标记为 `superseded`；超过最大年龄的投递在发送前标记为 `stale_event`。
+- 用户暂停/取消订阅、删除资料、目标被停用后，发送前复核会阻止旧通知送达。
+- 遇到 `429` 时按 `retry_after` 重新排期；普通失败按指数退避，达到最大尝试次数后进入 `dead`。
+- Telegram 返回用户已屏蔽、Chat 不存在或用户停用时，当前投递标记为 dead、目的地标记为不可达，并取消该 Chat 的其他待发送投递。用户发送 `/start` 后恢复可达性；被取消的旧事件不会补发。
+- 通知是至少一次语义：Telegram 已接受但本地尚未记录成功时崩溃，可能产生重复。数据库不会创建两条逻辑投递。
+
+## 9. 测试
+
+测试需要可创建临时数据库的 PostgreSQL 连接（`sqlx::test`）：
+
+```bash
+export DATABASE_URL=postgres://tgmo:change-me-please@127.0.0.1:5432/tgmo
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+```
+
+当前 45 项自动化测试通过，另有 1 项 ignored live smoke test。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、退订复核、队列取代和租约恢复等路径。
+
+真实站点 smoke test（会产生一次公网请求并遵守 robots.txt）：
+
+```bash
+cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
+```
+
+真实 Telegram 联调需要自己的 Token；自动化测试不记录或使用真实 Token。
+
+## 10. 数据、隐私与安全
+
+- 数据库保存 Telegram 数字身份、私信 Chat ID、订阅、事件和投递诊断；不要求手机号、邮箱或通讯录。
+- `/delete_me` 删除用户、订阅及该 Chat 的投递记录；发送该命令不需要用户已注册。删除后，非 `/start` 的命令和旧按钮不会重新创建资料；只有 `/start` 会重新注册。
+- 原始商家 HTML 默认不保存；数据库保存归一化商品、确认状态、事件和摘要健康信息。
+- 管理员身份来自启动配置中的数字用户 ID；按钮可见性不是权限边界。
+- 添加数据源时拒绝回环、私有、链路本地、保留地址、URL 凭据和非 HTTP(S) 协议；重定向的每一跳和连接到的对端地址会再次检查。
+- 商家文本在进入 HTML 通知前转义，只有 HTTP(S) 商品链接会渲染为锚点。
+- 不要把 `.env`、Bot Token、数据库密码、Cookie 或真实用户数据提交到仓库或日志。生产环境应限制 `.env` 权限，并通过部署平台密钥机制注入 Token。
+- 备份至少覆盖 PostgreSQL 数据卷；M1 没有内置备份命令。恢复前先停止写入进程，并验证迁移版本。
+
+## 11. 适配器范围
+
+- M1 的 `whmcs` 解析器针对公开的 hostlar 风格列表：`.tt-single-product` 内 `.tt-product-name h5`、`.qty`、`.price`、`a.btn-order-now`。
+- `.qty` 的明确数字是库存依据：缺少 `.qty` 或文本无数字时为 `unknown`，不会当作缺货。
+- 其他 WHMCS 主题、登录后页面、JavaScript 动态渲染、Cloudflare 挑战页不会自动获得支持。遇到 403/挑战页时只记录 blocked 并退避，不尝试绕过。
+- 需要访问官方 API 或正常浏览器才可读取的新站点，应通过新适配器/ADR 和固定脱敏样例接入，而不是提交任意 URL。

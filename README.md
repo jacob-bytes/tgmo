@@ -4,7 +4,7 @@
 
 TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页或接口，识别“缺货 → 有货”的变化，并通过 Telegram Bot 私信和频道触达订阅者。
 
-> **当前状态：文档基线阶段。** 仓库尚未包含实现代码。产品边界、架构和不可违反的约束见下方文档。
+> **当前状态：M1 纵向切片已实现。** 目前只有 Bot 私信通知；Telegram 频道发布、Mini App 与 M2 加固尚未实现。产品边界、架构和不可违反的约束见下方文档。
 
 ## 要做的事
 
@@ -26,6 +26,7 @@ TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续�
 
 | 文档 | 内容 |
 |---|---|
+| [M1 实现与运行说明](docs/operations-m1.md) | 本地/Docker Compose 运行、命令、环境变量、测试和已知限制 |
 | [产品需求与范围](docs/requirements.md) | 角色、功能需求、非功能需求和 MVP 验收条件 |
 | [系统架构](docs/architecture.md) | 组件、运行形态、数据流和系统不变量 |
 | [数据模型](docs/data-model.md) | 核心实体、库存状态机和一致性约束 |
@@ -42,6 +43,13 @@ TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续�
 - 抓取：优先 HTTP 与 HTML 解析；确有必要的动态页面才使用浏览器自动化。
 - Telegram：Bot 私信承担精确订阅，频道承担一对多发布；不使用多个 Bot Token 规避限速。
 - MVP 不引入 Redis；默认只运行一个 Bot 轮询实例和一个通知发送实例。
+
+## M1 当前能力
+
+- `tgmo migrate`、`tgmo bot`、`tgmo worker` 三个子命令。
+- 共享监控、WHMCS 样例适配器、库存状态机、Bot 私信订阅和持久化投递队列。
+- PostgreSQL 迁移、Docker Compose 骨架和自动化测试。
+- 运行方法、环境变量和未完成项见 [M1 实现与运行说明](docs/operations-m1.md)。
 
 ## 许可证
 

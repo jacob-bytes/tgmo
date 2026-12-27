@@ -16,6 +16,8 @@
 
 目标：在不需要频道、不需要 Redis、没有 Mini App 的情况下，证明“抓取 → 状态 → 事件 → 私信”链路正确。
 
+状态：**已实现（2026-12-27）**。自动化测试通过；尚未用真实 Telegram Bot Token 做人工联调。运行说明见 [operations-m1.md](operations-m1.md)。
+
 范围：
 
 - 建立 Rust Cargo workspace 与 `bot`、`worker` 子命令；提供 Docker Compose 和 PostgreSQL 迁移。
@@ -37,6 +39,8 @@ M1 退出条件：
 ## M2：频道发布与 MVP
 
 目标：达到可以让几千名订阅者使用的首个公开版本。
+
+状态：**未开始**。
 
 范围：
 

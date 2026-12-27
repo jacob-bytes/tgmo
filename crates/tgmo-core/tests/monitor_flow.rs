@@ -1,0 +1,658 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use sqlx::PgPool;
+use tgmo_core::{
+    accounts::AccountsService,
+    adapters::AdapterRegistry,
+    config::Config,
+    domain::SubscriptionTarget,
+    http::{FetchError, FetchedPage, PageFetcher},
+    monitor::{Monitor, ProcessOutcome},
+    store::Store,
+};
+use url::Url;
+
+const ADMIN_ID: i64 = 9_000;
+const PAGE_URL: &str = "https://merchant.example/store/category";
+
+enum FakeReply {
+    Page(FetchedPage),
+    NetworkError,
+    Blocked,
+}
+
+struct FakeFetcher {
+    replies: Mutex<VecDeque<FakeReply>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeFetcher {
+    fn new(replies: Vec<FakeReply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl PageFetcher for FakeFetcher {
+    async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
+        self.calls.lock().unwrap().push(url.to_string());
+        match self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("test did not enqueue enough fake fetch replies")
+        {
+            FakeReply::Page(page) => Ok(page),
+            FakeReply::NetworkError => {
+                Err(FetchError::Request("simulated network failure".to_owned()))
+            }
+            FakeReply::Blocked => Err(FetchError::AccessBlocked {
+                status: 403,
+                challenge: true,
+            }),
+        }
+    }
+}
+
+fn now() -> DateTime<Utc> {
+    Utc.timestamp_opt(1_800_000_000, 0).single().unwrap()
+}
+
+fn test_config() -> Config {
+    let mut config = Config::for_tests("postgres://unused/test");
+    config.admin_user_ids.insert(ADMIN_ID);
+    config.fetch.allow_private_hosts = true;
+    config.source_defaults.interval_seconds = 60;
+    config.source_defaults.jitter_seconds = 0;
+    config.source_defaults.confirmations_required = 1;
+    config.source_defaults.restock_cooldown_seconds = 300;
+    config
+}
+
+fn page(products: &[(&str, &str, Option<i32>)]) -> FetchedPage {
+    let mut cards = String::new();
+    for (id, name, quantity) in products {
+        let stock = quantity
+            .map(|quantity| {
+                format!(
+                    r#"<span class="qty text-muted small">{quantity} <span>available</span></span>"#
+                )
+            })
+            .unwrap_or_default();
+        cards.push_str(&format!(
+            r#"
+            <article class="tt-single-product" id="product{id}">
+              <div class="tt-product-name"><h5>{name}</h5></div>
+              <div class="product-pricing"><span class="price">$10.00 USD</span></div>
+              <div>{stock}</div>
+              <a href="/store/example/product-{id}" class="btn btn-primary btn-order-now">Order now</a>
+            </article>
+            "#
+        ));
+    }
+    FetchedPage {
+        final_url: Url::parse(PAGE_URL).unwrap(),
+        status: 200,
+        content_type: Some("text/html; charset=utf-8".to_owned()),
+        body: format!("<html><body><section>{cards}</section></body></html>"),
+    }
+}
+
+async fn add_merchant(
+    pool: &PgPool,
+    config: &Config,
+    at: DateTime<Utc>,
+) -> (AccountsService, i64, i64) {
+    let accounts = AccountsService::new(Store::new(pool.clone()), config);
+    let merchant_id = accounts
+        .admin_add_whmcs(ADMIN_ID, "merchant", "Merchant Example", PAGE_URL, None, at)
+        .await
+        .unwrap();
+    let source_id: i64 = sqlx::query_scalar("SELECT id FROM sources WHERE merchant_id = $1")
+        .bind(merchant_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (accounts, merchant_id, source_id)
+}
+
+async fn offer_id(pool: &PgPool, external_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT id FROM offers WHERE external_id = $1")
+        .bind(external_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn state(pool: &PgPool, offer_id: i64) -> (String, Option<String>, i32) {
+    sqlx::query_as(
+        r#"
+        SELECT stock_state, pending_confirmation_state, pending_confirmation_count
+        FROM offer_state WHERE offer_id = $1
+        "#,
+    )
+    .bind(offer_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn monitor(pool: &PgPool, config: &Config, fetcher: Arc<FakeFetcher>) -> Monitor {
+    Monitor::new(
+        Store::new(pool.clone()),
+        fetcher,
+        AdapterRegistry::builtin(),
+        config.worker.clone(),
+    )
+}
+
+#[sqlx::test]
+async fn baseline_restock_dedup_failure_and_cooldown(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (accounts, merchant_id, source_id) = add_merchant(&pool, &config, t0).await;
+    let store = Store::new(pool.clone());
+
+    // The admin path leaves an audit record and starts with no offers/events.
+    let audit_count: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_count, 1);
+
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page(&[
+            ("9001", "VPS One", Some(0)),
+            ("9002", "VPS Two", Some(2)),
+        ])),
+        FakeReply::Page(page(&[
+            ("9001", "VPS One", Some(3)),
+            ("9002", "VPS Two", Some(2)),
+        ])),
+        FakeReply::Page(page(&[
+            ("9001", "VPS One", Some(4)),
+            ("9002", "VPS Two", Some(2)),
+        ])),
+        FakeReply::NetworkError,
+        FakeReply::Page(page(&[
+            ("9001", "VPS One", Some(0)),
+            ("9002", "VPS Two", Some(2)),
+        ])),
+        FakeReply::Page(page(&[
+            ("9001", "VPS One", Some(1)),
+            ("9002", "VPS Two", Some(2)),
+        ])),
+        FakeReply::Blocked,
+    ]);
+    let monitor = monitor(&pool, &config, fetcher.clone());
+
+    // First poll: two baselines, no events and no deliveries.
+    let outcome = monitor.process_one(t0).await.unwrap();
+    assert_eq!(
+        outcome,
+        ProcessOutcome::Polled {
+            source_id,
+            offers_seen: 2,
+            events_created: 0,
+            degraded: false,
+        }
+    );
+    let offer_one = offer_id(&pool, "9001").await;
+    let offer_two = offer_id(&pool, "9002").await;
+    assert_eq!(state(&pool, offer_one).await.0, "out_of_stock");
+    assert_eq!(state(&pool, offer_two).await.0, "in_stock");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Two users, with the first user matching at three levels.
+    store
+        .ensure_user(1001, 1001, Some("alice"), Some("zh"), t0)
+        .await
+        .unwrap();
+    store
+        .ensure_user(1002, 1002, Some("bob"), Some("zh"), t0)
+        .await
+        .unwrap();
+    accounts
+        .subscribe(1001, SubscriptionTarget::Merchant(merchant_id), t0)
+        .await
+        .unwrap();
+    accounts
+        .subscribe(1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+    accounts
+        .subscribe(1001, SubscriptionTarget::Offer(offer_one), t0)
+        .await
+        .unwrap();
+    accounts
+        .subscribe(1002, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+
+    // Restock at t0+61: one event, one delivery per destination (not per rule).
+    let t1 = t0 + Duration::seconds(61);
+    let outcome = monitor.process_one(t1).await.unwrap();
+    assert_eq!(
+        outcome,
+        ProcessOutcome::Polled {
+            source_id,
+            offers_seen: 2,
+            events_created: 1,
+            degraded: false,
+        }
+    );
+    assert_eq!(state(&pool, offer_one).await.0, "in_stock");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let delivery_counts: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT destination_chat_id, count(*) FROM deliveries GROUP BY destination_chat_id ORDER BY destination_chat_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(delivery_counts, vec![(1001, 1), (1002, 1)]);
+
+    // Still in stock: no new event and no new delivery.
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(130))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ProcessOutcome::Polled {
+            events_created: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deliveries")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+
+    // A fetch failure must not alter inventory state or create events.
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(200))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ProcessOutcome::Failed {
+            source_id,
+            error_kind: "request_failed",
+            health: "degraded",
+        }
+    );
+    assert_eq!(state(&pool, offer_one).await.0, "in_stock");
+    let health: (String, i32, Option<String>) = sqlx::query_as(
+        "SELECT health, consecutive_failures, last_error_kind FROM sources WHERE id = $1",
+    )
+    .bind(source_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        health,
+        ("degraded".to_owned(), 1, Some("request_failed".to_owned()))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Explicit out-of-stock is a state change but not a customer event.
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(270))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ProcessOutcome::Polled {
+            events_created: 0,
+            ..
+        }
+    ));
+    assert_eq!(state(&pool, offer_one).await.0, "out_of_stock");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deliveries")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Cooldown elapsed since the first event; a second restock fans out again.
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(400))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ProcessOutcome::Polled {
+            events_created: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deliveries")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        4
+    );
+    let source_after_success: (String, i32) =
+        sqlx::query_as("SELECT health, consecutive_failures FROM sources WHERE id = $1")
+            .bind(source_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(source_after_success, ("healthy".to_owned(), 0));
+
+    // Access-blocked pages are explicit health failures, not product events.
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(470))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ProcessOutcome::Failed {
+            source_id,
+            error_kind: "access_blocked",
+            health: "blocked",
+        }
+    );
+    assert_eq!(state(&pool, offer_one).await.0, "in_stock");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(fetcher.calls.lock().unwrap().len(), 7);
+}
+
+#[sqlx::test]
+async fn missing_stock_is_unknown_and_does_not_change_state(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (_, _, source_id) = add_merchant(&pool, &config, t0).await;
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page(&[("9001", "VPS One", Some(0))])),
+        FakeReply::Page(page(&[("9001", "VPS One", None)])),
+        FakeReply::Page(page(&[("9001", "VPS One", Some(1))])),
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+
+    monitor.process_one(t0).await.unwrap();
+    let offer = offer_id(&pool, "9001").await;
+    assert_eq!(state(&pool, offer).await.0, "out_of_stock");
+
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(61))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ProcessOutcome::Polled {
+            source_id,
+            offers_seen: 1,
+            events_created: 0,
+            degraded: true,
+        }
+    );
+    assert_eq!(state(&pool, offer).await.0, "out_of_stock");
+    let health: (String, Option<String>) =
+        sqlx::query_as("SELECT health, last_error_kind FROM sources WHERE id = $1")
+            .bind(source_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        health,
+        ("degraded".to_owned(), Some("unknown_stock".to_owned()))
+    );
+
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(122))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ProcessOutcome::Polled {
+            events_created: 1,
+            ..
+        }
+    ));
+    assert_eq!(state(&pool, offer).await.0, "in_stock");
+}
+
+#[sqlx::test]
+async fn two_confirmations_are_required_for_restock(pool: PgPool) {
+    let mut config = test_config();
+    config.source_defaults.confirmations_required = 2;
+    config.source_defaults.restock_cooldown_seconds = 0;
+    let t0 = now();
+    let (accounts, _, source_id) = add_merchant(&pool, &config, t0).await;
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page(&[("9001", "VPS One", Some(0))])),
+        FakeReply::Page(page(&[("9001", "VPS One", Some(2))])),
+        FakeReply::Page(page(&[("9001", "VPS One", Some(2))])),
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+    let store = Store::new(pool.clone());
+
+    monitor.process_one(t0).await.unwrap();
+    let offer = offer_id(&pool, "9001").await;
+    store.ensure_user(1001, 1001, None, None, t0).await.unwrap();
+    accounts
+        .subscribe(1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(61))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ProcessOutcome::Polled {
+            events_created: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        state(&pool, offer).await,
+        ("out_of_stock".to_owned(), Some("in_stock".to_owned()), 1)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let outcome = monitor
+        .process_one(t0 + Duration::seconds(122))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ProcessOutcome::Polled {
+            events_created: 1,
+            ..
+        }
+    ));
+    assert_eq!(state(&pool, offer).await, ("in_stock".to_owned(), None, 0));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deliveries")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[sqlx::test]
+async fn source_claim_is_exclusive_and_disabled_merchants_are_skipped(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (accounts, merchant_id, source_id) = add_merchant(&pool, &config, t0).await;
+    let store = Store::new(pool.clone());
+
+    let first = store.claim_due_source(t0, 300).await.unwrap();
+    assert_eq!(first.map(|job| job.source_id), Some(source_id));
+    let second = store.claim_due_source(t0, 300).await.unwrap();
+    assert!(second.is_none());
+
+    accounts
+        .admin_set_merchant_enabled(ADMIN_ID, "merchant", false, t0)
+        .await
+        .unwrap();
+    // Expire the first lease to prove the merchant filter, not the lease, is
+    // responsible for the next result.
+    sqlx::query("UPDATE sources SET locked_until = NULL WHERE id = $1")
+        .bind(source_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(store.claim_due_source(t0, 300).await.unwrap().is_none());
+    let merchant_still_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merchants WHERE id = $1)")
+            .bind(merchant_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(merchant_still_exists);
+}
+
+#[sqlx::test]
+async fn non_authoritative_source_cannot_change_inventory_state_or_duplicate_events(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (_, merchant_id, first_source_id) = add_merchant(&pool, &config, t0).await;
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page(&[("9001", "VPS One", Some(0))])),
+        FakeReply::Page(page(&[("9001", "VPS One", Some(5))])),
+        FakeReply::Page(page(&[("9001", "VPS One", Some(1))])),
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+
+    monitor.process_one(t0).await.unwrap();
+    let offer = offer_id(&pool, "9001").await;
+    assert_eq!(state(&pool, offer).await.0, "out_of_stock");
+
+    // A second category page lists the same merchant offer. M1 has no admin
+    // command for additional sources, so insert this monitored page directly.
+    let second_source_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO sources (
+            merchant_id, kind, url, label, enabled, interval_seconds,
+            jitter_seconds, confirmations_required, restock_cooldown_seconds,
+            next_check_at, health, created_at, updated_at
+        )
+        VALUES (
+            $1, 'listing', 'https://merchant.example/store/category-2',
+            'Second list', TRUE, 60, 0, 1, 300, $2, 'unknown', $2, $2
+        )
+        RETURNING id
+        "#,
+    )
+    .bind(merchant_id)
+    .bind(t0 + Duration::seconds(1))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let second_poll = monitor
+        .process_one(t0 + Duration::seconds(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        second_poll,
+        ProcessOutcome::Polled {
+            source_id: second_source_id,
+            offers_seen: 1,
+            events_created: 0,
+            degraded: false,
+        }
+    );
+    assert_eq!(state(&pool, offer).await.0, "out_of_stock");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM offers")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM source_offers")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // The authoritative source still drives the only restock event.
+    let first_poll = monitor
+        .process_one(t0 + Duration::seconds(61))
+        .await
+        .unwrap();
+    assert_eq!(
+        first_poll,
+        ProcessOutcome::Polled {
+            source_id: first_source_id,
+            offers_seen: 1,
+            events_created: 1,
+            degraded: false,
+        }
+    );
+    assert_eq!(state(&pool, offer).await.0, "in_stock");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+}

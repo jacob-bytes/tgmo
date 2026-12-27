@@ -1,0 +1,1531 @@
+//! PostgreSQL persistence, claiming, transactional event/delivery creation,
+//! and diagnostic queries.
+
+use std::str::FromStr;
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sqlx::types::Json;
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
+
+use crate::{
+    adapters::AdapterOutput,
+    config::SourceDefaults,
+    domain::{DetectionDecision, DetectionPolicy, StateSnapshot, StockState, decide_detection},
+    http::FetchError,
+};
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+impl Store {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn migrate(&self) -> Result<()> {
+        MIGRATOR
+            .run(&self.pool)
+            .await
+            .context("failed to run PostgreSQL migrations")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceJob {
+    pub source_id: i64,
+    pub merchant_id: i64,
+    pub merchant_name: String,
+    pub adapter_key: String,
+    pub url: String,
+    pub label: String,
+    pub interval_seconds: i32,
+    pub jitter_seconds: i32,
+    pub consecutive_failures: i32,
+    pub confirmations_required: i16,
+    pub restock_cooldown_seconds: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyOutcome {
+    pub offers_seen: usize,
+    pub events_created: usize,
+    pub degraded: bool,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct SourceJobRow {
+    source_id: i64,
+    merchant_id: i64,
+    merchant_name: String,
+    adapter_key: String,
+    url: String,
+    label: String,
+    interval_seconds: i32,
+    jitter_seconds: i32,
+    consecutive_failures: i32,
+    confirmations_required: i16,
+    restock_cooldown_seconds: i32,
+}
+
+impl From<SourceJobRow> for SourceJob {
+    fn from(row: SourceJobRow) -> Self {
+        Self {
+            source_id: row.source_id,
+            merchant_id: row.merchant_id,
+            merchant_name: row.merchant_name,
+            adapter_key: row.adapter_key,
+            url: row.url,
+            label: row.label,
+            interval_seconds: row.interval_seconds,
+            jitter_seconds: row.jitter_seconds,
+            consecutive_failures: row.consecutive_failures,
+            confirmations_required: row.confirmations_required,
+            restock_cooldown_seconds: row.restock_cooldown_seconds,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct SourceStateRow {
+    stock_state: String,
+    state_version: i64,
+    pending_confirmation_state: Option<String>,
+    pending_confirmation_count: i32,
+    last_restock_event_at: Option<DateTime<Utc>>,
+}
+
+impl SourceStateRow {
+    fn snapshot(&self) -> Result<StateSnapshot> {
+        let stock_state = StockState::from_str(&self.stock_state)
+            .map_err(|err| anyhow!("invalid persisted stock state: {err}"))?;
+        let pending_state = self
+            .pending_confirmation_state
+            .as_deref()
+            .map(StockState::from_str)
+            .transpose()
+            .map_err(|err| anyhow!("invalid pending stock state: {err}"))?;
+        Ok(StateSnapshot {
+            stock_state,
+            state_version: self.state_version,
+            pending_state,
+            pending_count: self.pending_confirmation_count,
+            last_restock_event_at: self.last_restock_event_at,
+        })
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct OfferUpsertRow {
+    id: i64,
+    authoritative_source_id: i64,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MerchantOption {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceOption {
+    pub id: i64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SourceDetail {
+    pub id: i64,
+    pub merchant_id: i64,
+    pub merchant_name: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct OfferOption {
+    pub id: i64,
+    pub external_id: String,
+    pub name: String,
+    pub canonical_url: String,
+    pub active: bool,
+    pub stock_state: String,
+    pub stock_quantity: Option<i32>,
+    pub last_verified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubscriptionItem {
+    pub id: i64,
+    pub enabled: bool,
+    pub target_title: String,
+    pub available: bool,
+}
+
+#[derive(Debug, FromRow)]
+struct SubscriptionItemRow {
+    id: i64,
+    enabled: bool,
+    merchant_id: Option<i64>,
+    source_id: Option<i64>,
+    offer_id: Option<i64>,
+    target_title: Option<String>,
+    available: Option<bool>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct MerchantSummary {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub adapter_key: String,
+    pub enabled: bool,
+    pub source_count: i64,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SourceSummary {
+    pub id: i64,
+    pub merchant_id: i64,
+    pub merchant_name: String,
+    pub label: String,
+    pub health: String,
+    pub enabled: bool,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub consecutive_failures: i32,
+    pub last_error_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct QueueStats {
+    pub pending: i64,
+    pub sending: i64,
+    pub dead: i64,
+    pub canceled: i64,
+    pub oldest_pending_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DeliveryJob {
+    pub delivery_id: i64,
+    pub event_id: i64,
+    pub chat_id: i64,
+    pub attempts: i32,
+    pub offer_id: i64,
+    pub offer_name: String,
+    pub offer_url: String,
+    pub attributes: Value,
+    pub merchant_name: String,
+    pub occurred_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------------------
+// Metric scheduler
+// ---------------------------------------------------------------------------
+
+impl Store {
+    /// Atomically claim one due source for a worker lease. Only enabled sources
+    /// of enabled merchants are eligible.
+    pub async fn claim_due_source(
+        &self,
+        now: DateTime<Utc>,
+        lease_seconds: u64,
+    ) -> Result<Option<SourceJob>> {
+        let row = sqlx::query_as::<_, SourceJobRow>(
+            r#"
+            WITH candidate AS (
+                SELECT s.id
+                FROM sources s
+                JOIN merchants m ON m.id = s.merchant_id
+                WHERE s.enabled
+                  AND m.enabled
+                  AND s.next_check_at <= $1
+                  AND (s.locked_until IS NULL OR s.locked_until <= $1)
+                ORDER BY s.next_check_at ASC, s.id ASC
+                FOR UPDATE OF s SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE sources s
+            SET locked_until = $1 + make_interval(secs => $2::double precision),
+                last_attempt_at = $1,
+                updated_at = $1
+            FROM candidate c, merchants m
+            WHERE s.id = c.id
+              AND m.id = s.merchant_id
+            RETURNING
+                s.id AS source_id,
+                s.merchant_id,
+                m.name AS merchant_name,
+                m.adapter_key,
+                s.url,
+                s.label,
+                s.interval_seconds,
+                s.jitter_seconds,
+                s.consecutive_failures,
+                s.confirmations_required,
+                s.restock_cooldown_seconds
+            "#,
+        )
+        .bind(now)
+        .bind(lease_seconds as f64)
+        .fetch_optional(&self.pool)
+        .await
+        .context("claiming due source")?;
+
+        Ok(row.map(SourceJob::from))
+    }
+
+    /// Record a fetch/parse failure without touching any offer state.
+    pub async fn record_source_failure(
+        &self,
+        source_id: i64,
+        health: &str,
+        error_kind: &str,
+        summary: &str,
+        next_check_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let result = sqlx::query(
+            r#"
+            UPDATE sources
+            SET health = $2,
+                last_error_kind = $3,
+                last_error_at = $4,
+                consecutive_failures = consecutive_failures + 1,
+                last_check_summary = $5,
+                next_check_at = $6,
+                locked_until = NULL,
+                updated_at = $4
+            WHERE id = $1
+            "#,
+        )
+        .bind(source_id)
+        .bind(health)
+        .bind(error_kind)
+        .bind(now)
+        .bind(summary)
+        .bind(next_check_at)
+        .execute(&self.pool)
+        .await
+        .context("recording source failure")?;
+
+        if result.rows_affected() != 1 {
+            return Err(anyhow!(
+                "source {source_id} not found while recording failure"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persist normalized observations, apply state transitions, create
+    /// restock events + delivery intents in one transaction, and finish the
+    /// source schedule. No HTTP I/O happens under this transaction.
+    pub async fn record_source_success(
+        &self,
+        job: &SourceJob,
+        output: &AdapterOutput,
+        now: DateTime<Utc>,
+        next_check_at: DateTime<Utc>,
+    ) -> Result<ApplyOutcome> {
+        if output.offers.is_empty() {
+            return Err(anyhow!(
+                "adapter returned no offers; a successful source must contain data"
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting observation transaction")?;
+        let mut events_created = 0usize;
+        let mut seen_offer_ids = Vec::with_capacity(output.offers.len());
+
+        for observation in &output.offers {
+            let offer_row = sqlx::query_as::<_, OfferUpsertRow>(
+                r#"
+                INSERT INTO offers (
+                    merchant_id, external_id, authoritative_source_id,
+                    canonical_url, name, attributes, first_seen_at,
+                    last_seen_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7)
+                ON CONFLICT (merchant_id, external_id)
+                DO UPDATE SET
+                    canonical_url = EXCLUDED.canonical_url,
+                    name = EXCLUDED.name,
+                    attributes = EXCLUDED.attributes,
+                    last_seen_at = EXCLUDED.last_seen_at,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING id, authoritative_source_id, active
+                "#,
+            )
+            .bind(job.merchant_id)
+            .bind(&observation.external_id)
+            .bind(job.source_id)
+            .bind(observation.url.as_str())
+            .bind(&observation.name)
+            .bind(Json(&observation.attributes))
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| {
+                format!(
+                    "upserting offer {} for source {}",
+                    observation.external_id, job.source_id
+                )
+            })?;
+
+            seen_offer_ids.push(offer_row.id);
+            sqlx::query(
+                r#"
+                INSERT INTO offer_state (offer_id, updated_at)
+                VALUES ($1, $2)
+                ON CONFLICT (offer_id) DO NOTHING
+                "#,
+            )
+            .bind(offer_row.id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .context("creating missing offer state")?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO source_offers (
+                    source_id, offer_id, merchant_id, visible, last_seen_at
+                )
+                VALUES ($1, $2, $3, TRUE, $4)
+                ON CONFLICT (source_id, offer_id)
+                DO UPDATE SET visible = TRUE, last_seen_at = EXCLUDED.last_seen_at
+                "#,
+            )
+            .bind(job.source_id)
+            .bind(offer_row.id)
+            .bind(job.merchant_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .context("upserting source/offer association")?;
+
+            // Only the authoritative source may drive inventory state.
+            if offer_row.authoritative_source_id == job.source_id && offer_row.active {
+                let state_row = sqlx::query_as::<_, SourceStateRow>(
+                    r#"
+                    SELECT
+                        stock_state,
+                        state_version,
+                        pending_confirmation_state,
+                        pending_confirmation_count,
+                        last_restock_event_at
+                    FROM offer_state
+                    WHERE offer_id = $1
+                    FOR UPDATE
+                    "#,
+                )
+                .bind(offer_row.id)
+                .fetch_one(&mut *tx)
+                .await
+                .context("locking offer state")?;
+
+                let snapshot = state_row.snapshot()?;
+                let decision = decide_detection(
+                    &snapshot,
+                    observation.stock_state,
+                    &DetectionPolicy {
+                        confirmations_required: job.confirmations_required,
+                        restock_cooldown_seconds: job.restock_cooldown_seconds,
+                    },
+                    now,
+                );
+
+                match decision {
+                    DetectionDecision::Ignored => {
+                        sqlx::query(
+                            r#"
+                            UPDATE offer_state
+                            SET last_observed_at = $2, updated_at = $2
+                            WHERE offer_id = $1
+                            "#,
+                        )
+                        .bind(offer_row.id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .context("recording unknown observation")?;
+                    }
+                    DetectionDecision::NoTransition {
+                        pending_state,
+                        pending_count,
+                    } => {
+                        let same_state = observation.stock_state == snapshot.stock_state;
+                        sqlx::query(
+                            r#"
+                            UPDATE offer_state
+                            SET stock_quantity = CASE WHEN $3 THEN $4 ELSE stock_quantity END,
+                                last_observed_at = $2,
+                                last_verified_at = CASE WHEN $3 THEN $2 ELSE last_verified_at END,
+                                pending_confirmation_state = $5,
+                                pending_confirmation_count = $6,
+                                updated_at = $2
+                            WHERE offer_id = $1
+                            "#,
+                        )
+                        .bind(offer_row.id)
+                        .bind(now)
+                        .bind(same_state)
+                        .bind(observation.stock_quantity)
+                        .bind(
+                            pending_state
+                                .filter(|state| state.is_explicit())
+                                .map(StockState::as_str),
+                        )
+                        .bind(pending_count)
+                        .execute(&mut *tx)
+                        .await
+                        .context("recording pending stock confirmation")?;
+                    }
+                    DetectionDecision::Transition {
+                        new_state,
+                        new_version,
+                        emit_restock,
+                    } => {
+                        let restock_time = if emit_restock { Some(now) } else { None };
+                        sqlx::query(
+                            r#"
+                            UPDATE offer_state
+                            SET stock_state = $2,
+                                stock_quantity = $3,
+                                state_version = $4,
+                                state_changed_at = $5,
+                                last_observed_at = $5,
+                                last_verified_at = $5,
+                                pending_confirmation_state = NULL,
+                                pending_confirmation_count = 0,
+                                last_restock_event_at = COALESCE($6, last_restock_event_at),
+                                updated_at = $5
+                            WHERE offer_id = $1
+                            "#,
+                        )
+                        .bind(offer_row.id)
+                        .bind(new_state.as_str())
+                        .bind(observation.stock_quantity)
+                        .bind(new_version)
+                        .bind(now)
+                        .bind(restock_time)
+                        .execute(&mut *tx)
+                        .await
+                        .context("applying stock transition")?;
+
+                        if emit_restock {
+                            let event_id: i64 = sqlx::query_scalar(
+                                r#"
+                                INSERT INTO events (
+                                    offer_id, kind, from_state, to_state,
+                                    transition_version, occurred_at
+                                )
+                                VALUES (
+                                    $1, 'restock', 'out_of_stock', 'in_stock',
+                                    $2, $3
+                                )
+                                RETURNING id
+                                "#,
+                            )
+                            .bind(offer_row.id)
+                            .bind(new_version)
+                            .bind(now)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .context("inserting restock event")?;
+
+                            sqlx::query(
+                                r#"
+                                INSERT INTO deliveries (
+                                    event_id, destination_kind, destination_chat_id
+                                )
+                                SELECT DISTINCT
+                                    $1, 'user_dm', u.dm_chat_id
+                                FROM users u
+                                JOIN subscriptions s
+                                  ON s.user_id = u.telegram_user_id
+                                JOIN offers o ON o.id = $2
+                                JOIN merchants m ON m.id = o.merchant_id
+                                WHERE s.enabled
+                                  AND u.dm_reachable
+                                  AND m.enabled
+                                  AND o.active
+                                  AND (
+                                      s.merchant_id = o.merchant_id
+                                      OR s.offer_id = o.id
+                                      OR (
+                                          s.source_id IS NOT NULL
+                                          AND EXISTS (
+                                              SELECT 1
+                                              FROM source_offers so
+                                              JOIN sources src ON src.id = so.source_id
+                                              WHERE so.source_id = s.source_id
+                                                AND so.offer_id = o.id
+                                                AND so.visible
+                                                AND src.enabled
+                                                AND src.merchant_id = o.merchant_id
+                                          )
+                                      )
+                                  )
+                                ON CONFLICT (event_id, destination_kind, destination_chat_id)
+                                DO NOTHING
+                                "#,
+                            )
+                            .bind(event_id)
+                            .bind(offer_row.id)
+                            .execute(&mut *tx)
+                            .await
+                            .context("fanning out restock deliveries")?;
+
+                            // A newer restock for the same offer supersedes older
+                            // pending copies for the same destination. This keeps a
+                            // delayed queue from delivering obsolete stock notices.
+                            sqlx::query(
+                                r#"
+                                UPDATE deliveries old
+                                SET status = 'canceled',
+                                    locked_until = NULL,
+                                    last_error_kind = 'superseded',
+                                    last_error_at = $3
+                                FROM events old_e, deliveries newer
+                                JOIN events newer_e
+                                  ON newer_e.id = newer.event_id
+                                WHERE old.event_id = old_e.id
+                                  AND old_e.offer_id = $2
+                                  AND newer_e.offer_id = $2
+                                  AND newer.event_id = $1
+                                  AND old.destination_kind = newer.destination_kind
+                                  AND old.destination_chat_id = newer.destination_chat_id
+                                  AND old.id <> newer.id
+                                  AND old.status = 'pending'
+                                "#,
+                            )
+                            .bind(event_id)
+                            .bind(offer_row.id)
+                            .bind(now)
+                            .execute(&mut *tx)
+                            .await
+                            .context("superseding older pending restock deliveries")?;
+
+                            events_created += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // When the page parsed cleanly, associations absent from this poll
+        // become non-visible. A partial/degraded parse never hides offers.
+        if !output.is_degraded() {
+            sqlx::query(
+                r#"
+                UPDATE source_offers
+                SET visible = FALSE
+                WHERE source_id = $1
+                  AND NOT (offer_id = ANY($2))
+                "#,
+            )
+            .bind(job.source_id)
+            .bind(&seen_offer_ids)
+            .execute(&mut *tx)
+            .await
+            .context("hiding offers no longer seen on a clean source poll")?;
+        }
+
+        let degraded = output.is_degraded();
+        let error_kind = if output.has_unknown_stock() {
+            Some("unknown_stock")
+        } else if degraded {
+            Some("partial_parse")
+        } else {
+            None
+        };
+        let summary = format!(
+            "offers={}, warnings={}, restock_events={}",
+            output.offers.len(),
+            output.warnings.len(),
+            events_created
+        );
+        let health = if degraded { "degraded" } else { "healthy" };
+
+        sqlx::query(
+            r#"
+            UPDATE sources
+            SET health = $2,
+                last_success_at = $3,
+                consecutive_failures = 0,
+                last_error_kind = $4,
+                last_error_at = CASE WHEN $4::text IS NULL THEN NULL ELSE $3 END,
+                last_check_summary = $5,
+                next_check_at = $6,
+                locked_until = NULL,
+                updated_at = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(job.source_id)
+        .bind(health)
+        .bind(now)
+        .bind(error_kind)
+        .bind(&summary)
+        .bind(next_check_at)
+        .execute(&mut *tx)
+        .await
+        .context("finishing successful source poll")?;
+
+        tx.commit()
+            .await
+            .context("committing observations and restock events")?;
+
+        Ok(ApplyOutcome {
+            offers_seen: output.offers.len(),
+            events_created,
+            degraded,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Users and subscriptions
+// ---------------------------------------------------------------------------
+
+impl Store {
+    pub async fn ensure_user(
+        &self,
+        telegram_user_id: i64,
+        dm_chat_id: i64,
+        username: Option<&str>,
+        language_code: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO users (
+                telegram_user_id, dm_chat_id, username, language_code,
+                dm_reachable, created_at, last_seen_at
+            )
+            VALUES ($1, $2, $3, $4, TRUE, $5, $5)
+            ON CONFLICT (telegram_user_id)
+            DO UPDATE SET
+                dm_chat_id = EXCLUDED.dm_chat_id,
+                username = EXCLUDED.username,
+                language_code = EXCLUDED.language_code,
+                dm_reachable = TRUE,
+                last_seen_at = EXCLUDED.last_seen_at
+            "#,
+        )
+        .bind(telegram_user_id)
+        .bind(dm_chat_id)
+        .bind(username)
+        .bind(language_code)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("registering or refreshing user")?;
+        Ok(())
+    }
+
+    /// Refresh an already registered user after a Telegram interaction without
+    /// recreating a profile that the user deleted. Returns `false` when no
+    /// profile exists; only `/start` uses `ensure_user` to create one.
+    pub async fn touch_user(
+        &self,
+        telegram_user_id: i64,
+        dm_chat_id: i64,
+        username: Option<&str>,
+        language_code: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            r#"
+            UPDATE users
+            SET dm_chat_id = $2,
+                username = $3,
+                language_code = $4,
+                dm_reachable = TRUE,
+                last_seen_at = $5
+            WHERE telegram_user_id = $1
+            "#,
+        )
+        .bind(telegram_user_id)
+        .bind(dm_chat_id)
+        .bind(username)
+        .bind(language_code)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("refreshing existing user")?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn delete_user(&self, telegram_user_id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let chat_id: Option<i64> = sqlx::query_scalar(
+            "SELECT dm_chat_id FROM users WHERE telegram_user_id = $1 FOR UPDATE",
+        )
+        .bind(telegram_user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(chat_id) = chat_id else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+
+        // Remove the destination's delivery history as part of the user's data
+        // deletion request. Events themselves contain no personal data.
+        sqlx::query("DELETE FROM deliveries WHERE destination_chat_id = $1")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE telegram_user_id = $1")
+            .bind(telegram_user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn target_available(
+        &self,
+        target: crate::domain::SubscriptionTarget,
+    ) -> Result<bool> {
+        let available = match target {
+            crate::domain::SubscriptionTarget::Merchant(id) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM merchants WHERE id = $1 AND enabled)",
+                )
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?
+            }
+            crate::domain::SubscriptionTarget::Source(id) => {
+                sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1
+                        FROM sources s
+                        JOIN merchants m ON m.id = s.merchant_id
+                        WHERE s.id = $1 AND s.enabled AND m.enabled
+                    )
+                    "#,
+                )
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?
+            }
+            crate::domain::SubscriptionTarget::Offer(id) => {
+                sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1
+                        FROM offers o
+                        JOIN merchants m ON m.id = o.merchant_id
+                        WHERE o.id = $1 AND o.active AND m.enabled
+                    )
+                    "#,
+                )
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+        Ok(available)
+    }
+
+    /// Insert or resume a subscription. Reuses an existing disabled row rather
+    /// than duplicating the target.
+    pub async fn add_subscription(
+        &self,
+        telegram_user_id: i64,
+        target: crate::domain::SubscriptionTarget,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let id = match target {
+            crate::domain::SubscriptionTarget::Merchant(merchant_id) => {
+                sqlx::query_scalar(
+                    r#"
+                    INSERT INTO subscriptions (
+                        user_id, merchant_id, enabled, created_at, updated_at
+                    )
+                    VALUES ($1, $2, TRUE, $3, $3)
+                    ON CONFLICT (user_id, merchant_id)
+                        WHERE merchant_id IS NOT NULL
+                    DO UPDATE SET enabled = TRUE, updated_at = EXCLUDED.updated_at
+                    RETURNING id
+                    "#,
+                )
+                .bind(telegram_user_id)
+                .bind(merchant_id)
+                .bind(now)
+                .fetch_one(&self.pool)
+                .await
+            }
+            crate::domain::SubscriptionTarget::Source(source_id) => {
+                sqlx::query_scalar(
+                    r#"
+                    INSERT INTO subscriptions (
+                        user_id, source_id, enabled, created_at, updated_at
+                    )
+                    VALUES ($1, $2, TRUE, $3, $3)
+                    ON CONFLICT (user_id, source_id)
+                        WHERE source_id IS NOT NULL
+                    DO UPDATE SET enabled = TRUE, updated_at = EXCLUDED.updated_at
+                    RETURNING id
+                    "#,
+                )
+                .bind(telegram_user_id)
+                .bind(source_id)
+                .bind(now)
+                .fetch_one(&self.pool)
+                .await
+            }
+            crate::domain::SubscriptionTarget::Offer(offer_id) => {
+                sqlx::query_scalar(
+                    r#"
+                    INSERT INTO subscriptions (
+                        user_id, offer_id, enabled, created_at, updated_at
+                    )
+                    VALUES ($1, $2, TRUE, $3, $3)
+                    ON CONFLICT (user_id, offer_id)
+                        WHERE offer_id IS NOT NULL
+                    DO UPDATE SET enabled = TRUE, updated_at = EXCLUDED.updated_at
+                    RETURNING id
+                    "#,
+                )
+                .bind(telegram_user_id)
+                .bind(offer_id)
+                .bind(now)
+                .fetch_one(&self.pool)
+                .await
+            }
+        }
+        .context("adding subscription")?;
+        Ok(id)
+    }
+
+    pub async fn set_subscription_enabled(
+        &self,
+        telegram_user_id: i64,
+        subscription_id: i64,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            r#"
+            UPDATE subscriptions
+            SET enabled = $3, updated_at = $4
+            WHERE id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(subscription_id)
+        .bind(telegram_user_id)
+        .bind(enabled)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("updating subscription")?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn delete_subscription(
+        &self,
+        telegram_user_id: i64,
+        subscription_id: i64,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM subscriptions WHERE id = $1 AND user_id = $2")
+            .bind(subscription_id)
+            .bind(telegram_user_id)
+            .execute(&self.pool)
+            .await
+            .context("deleting subscription")?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn list_subscriptions(&self, telegram_user_id: i64) -> Result<Vec<SubscriptionItem>> {
+        let rows = sqlx::query_as::<_, SubscriptionItemRow>(
+            r#"
+            SELECT
+                s.id,
+                s.enabled,
+                s.merchant_id,
+                s.source_id,
+                s.offer_id,
+                COALESCE(m.name, src.label, o.name) AS target_title,
+                CASE
+                    WHEN s.merchant_id IS NOT NULL THEN m.enabled
+                    WHEN s.source_id IS NOT NULL THEN src.enabled AND m_src.enabled
+                    WHEN s.offer_id IS NOT NULL THEN o.active AND m_offer.enabled
+                    ELSE FALSE
+                END AS available
+            FROM subscriptions s
+            LEFT JOIN merchants m ON m.id = s.merchant_id
+            LEFT JOIN sources src ON src.id = s.source_id
+            LEFT JOIN merchants m_src ON m_src.id = src.merchant_id
+            LEFT JOIN offers o ON o.id = s.offer_id
+            LEFT JOIN merchants m_offer ON m_offer.id = o.merchant_id
+            WHERE s.user_id = $1
+            ORDER BY s.id
+            "#,
+        )
+        .bind(telegram_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("listing subscriptions")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| SubscriptionItem {
+                id: row.id,
+                enabled: row.enabled,
+                target_title: row.target_title.unwrap_or_else(|| {
+                    format!(
+                        "target({},{},{})",
+                        row.merchant_id.unwrap_or_default(),
+                        row.source_id.unwrap_or_default(),
+                        row.offer_id.unwrap_or_default()
+                    )
+                }),
+                available: row.available.unwrap_or(false),
+            })
+            .collect())
+    }
+
+    pub async fn list_enabled_merchants(&self) -> Result<Vec<MerchantOption>> {
+        let rows = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT id, slug, name FROM merchants WHERE enabled ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("listing enabled merchants")?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, slug, name)| MerchantOption { id, slug, name })
+            .collect())
+    }
+
+    pub async fn list_enabled_sources(&self, merchant_id: i64) -> Result<Vec<SourceOption>> {
+        let rows = sqlx::query_as::<_, (i64, String)>(
+            r#"
+            SELECT s.id, s.label
+            FROM sources s
+            JOIN merchants m ON m.id = s.merchant_id
+            WHERE s.merchant_id = $1 AND s.enabled AND m.enabled
+            ORDER BY s.id
+            "#,
+        )
+        .bind(merchant_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("listing enabled sources")?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, label)| SourceOption { id, label })
+            .collect())
+    }
+
+    pub async fn enabled_source_detail(&self, source_id: i64) -> Result<Option<SourceDetail>> {
+        sqlx::query_as::<_, SourceDetail>(
+            r#"
+            SELECT s.id, s.merchant_id, m.name AS merchant_name, s.label
+            FROM sources s
+            JOIN merchants m ON m.id = s.merchant_id
+            WHERE s.id = $1 AND s.enabled AND m.enabled
+            "#,
+        )
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading enabled source detail")
+    }
+
+    pub async fn list_offers_for_source(&self, source_id: i64) -> Result<Vec<OfferOption>> {
+        sqlx::query_as::<_, OfferOption>(
+            r#"
+            SELECT
+                o.id,
+                o.external_id,
+                o.name,
+                o.canonical_url,
+                o.active,
+                os.stock_state,
+                os.stock_quantity,
+                os.last_verified_at
+            FROM offers o
+            JOIN source_offers so ON so.offer_id = o.id
+            JOIN offer_state os ON os.offer_id = o.id
+            WHERE so.source_id = $1 AND so.visible
+            ORDER BY o.id
+            "#,
+        )
+        .bind(source_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("listing offers for source")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Administrator queries and writes
+// ---------------------------------------------------------------------------
+
+impl Store {
+    pub async fn merchant_exists(&self, slug: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merchants WHERE slug = $1)")
+            .bind(slug)
+            .fetch_one(&self.pool)
+            .await
+            .context("checking merchant slug")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admin_add_whmcs_merchant(
+        &self,
+        admin_user_id: i64,
+        slug: &str,
+        name: &str,
+        url: &str,
+        label: &str,
+        defaults: &SourceDefaults,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let mut tx = self.pool.begin().await?;
+        let merchant_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO merchants (slug, name, adapter_key, enabled, created_at, updated_at)
+            VALUES ($1, $2, 'whmcs', TRUE, $3, $3)
+            RETURNING id
+            "#,
+        )
+        .bind(slug)
+        .bind(name)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .with_context(|| format!("inserting merchant {slug}"))?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO sources (
+                merchant_id, kind, url, label, enabled, interval_seconds,
+                jitter_seconds, confirmations_required,
+                restock_cooldown_seconds, next_check_at, created_at, updated_at
+            )
+            VALUES ($1, 'listing', $2, $3, TRUE, $4, $5, $6, $7, $8, $8, $8)
+            "#,
+        )
+        .bind(merchant_id)
+        .bind(url)
+        .bind(label)
+        .bind(defaults.interval_seconds)
+        .bind(defaults.jitter_seconds)
+        .bind(defaults.confirmations_required)
+        .bind(defaults.restock_cooldown_seconds)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("inserting initial source for merchant {slug}"))?;
+
+        write_admin_audit(
+            &mut tx,
+            admin_user_id,
+            "merchant.add",
+            "merchant",
+            slug,
+            json!({"adapter": "whmcs", "url": url, "label": label}),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(merchant_id)
+    }
+
+    pub async fn admin_set_merchant_enabled(
+        &self,
+        admin_user_id: i64,
+        slug: &str,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let merchant_id: Option<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE merchants
+            SET enabled = $2, updated_at = $3
+            WHERE slug = $1
+            RETURNING id
+            "#,
+        )
+        .bind(slug)
+        .bind(enabled)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(id) = merchant_id {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                if enabled {
+                    "merchant.enable"
+                } else {
+                    "merchant.disable"
+                },
+                "merchant",
+                slug,
+                json!({"merchant_id": id, "enabled": enabled}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(merchant_id)
+    }
+
+    pub async fn list_merchants_for_admin(&self) -> Result<Vec<MerchantSummary>> {
+        sqlx::query_as::<_, MerchantSummary>(
+            r#"
+            SELECT
+                m.id, m.slug, m.name, m.adapter_key, m.enabled,
+                (SELECT count(*) FROM sources s WHERE s.merchant_id = m.id) AS source_count
+            FROM merchants m
+            ORDER BY m.id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("listing merchants for admin")
+    }
+
+    pub async fn list_source_health(&self) -> Result<Vec<SourceSummary>> {
+        sqlx::query_as::<_, SourceSummary>(
+            r#"
+            SELECT
+                s.id, s.merchant_id, m.name AS merchant_name, s.label,
+                s.health, s.enabled, s.last_attempt_at, s.last_success_at,
+                s.consecutive_failures, s.last_error_kind
+            FROM sources s
+            JOIN merchants m ON m.id = s.merchant_id
+            ORDER BY m.id, s.id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("listing source health")
+    }
+
+    pub async fn queue_stats(&self) -> Result<QueueStats> {
+        sqlx::query_as::<_, QueueStats>(
+            r#"
+            SELECT
+                count(*) FILTER (WHERE status = 'pending') AS pending,
+                count(*) FILTER (WHERE status = 'sending') AS sending,
+                count(*) FILTER (WHERE status = 'dead') AS dead,
+                count(*) FILTER (WHERE status = 'canceled') AS canceled,
+                min(next_attempt_at) FILTER (WHERE status = 'pending') AS oldest_pending_at
+            FROM deliveries
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("reading delivery queue stats")
+    }
+}
+
+async fn write_admin_audit(
+    tx: &mut Transaction<'_, Postgres>,
+    admin_user_id: i64,
+    action: &str,
+    target_type: &str,
+    target_id: &str,
+    details: Value,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO admin_audit (
+            admin_user_id, action, target_type, target_id, details, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)
+        "#,
+    )
+    .bind(admin_user_id)
+    .bind(action)
+    .bind(target_type)
+    .bind(target_id)
+    .bind(Json(details))
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .context("writing admin audit")?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Delivery queue
+// ---------------------------------------------------------------------------
+
+impl Store {
+    pub async fn claim_due_delivery(
+        &self,
+        now: DateTime<Utc>,
+        lease_seconds: u64,
+    ) -> Result<Option<DeliveryJob>> {
+        sqlx::query_as::<_, DeliveryJob>(
+            r#"
+            WITH candidate AS (
+                SELECT d.id
+                FROM deliveries d
+                WHERE (
+                    d.status = 'pending' AND d.next_attempt_at <= $1
+                ) OR (
+                    d.status = 'sending'
+                    AND d.locked_until IS NOT NULL
+                    AND d.locked_until <= $1
+                )
+                ORDER BY d.next_attempt_at ASC, d.id ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE deliveries d
+            SET status = 'sending',
+                locked_until = $1 + make_interval(secs => $2::double precision)
+            FROM candidate c, events e, offers o, merchants m
+            WHERE d.id = c.id
+              AND e.id = d.event_id
+              AND o.id = e.offer_id
+              AND m.id = o.merchant_id
+            RETURNING
+                d.id AS delivery_id,
+                d.event_id,
+                d.destination_chat_id AS chat_id,
+                d.attempts,
+                e.offer_id,
+                o.name AS offer_name,
+                o.canonical_url AS offer_url,
+                o.attributes,
+                m.name AS merchant_name,
+                e.occurred_at
+            "#,
+        )
+        .bind(now)
+        .bind(lease_seconds as f64)
+        .fetch_optional(&self.pool)
+        .await
+        .context("claiming due delivery")
+    }
+
+    /// Recheck the destination and subscriptions immediately before sending.
+    /// This is what makes delayed notifications safe after unsubscribe, pause,
+    /// merchant disable, or subscription deletion.
+    pub async fn delivery_still_wanted(&self, delivery_id: i64) -> Result<bool> {
+        let wanted: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM deliveries d
+                JOIN events e ON e.id = d.event_id
+                JOIN offers o ON o.id = e.offer_id
+                JOIN merchants m ON m.id = o.merchant_id
+                JOIN users u ON u.dm_chat_id = d.destination_chat_id
+                WHERE d.id = $1
+                  AND d.destination_kind = 'user_dm'
+                  AND u.dm_reachable
+                  AND m.enabled
+                  AND o.active
+                  AND EXISTS (
+                      SELECT 1
+                      FROM subscriptions s
+                      WHERE s.user_id = u.telegram_user_id
+                        AND s.enabled
+                        AND (
+                            s.merchant_id = o.merchant_id
+                            OR s.offer_id = o.id
+                            OR (
+                                s.source_id IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM source_offers so
+                                    JOIN sources src ON src.id = so.source_id
+                                    WHERE so.source_id = s.source_id
+                                      AND so.offer_id = o.id
+                                      AND so.visible
+                                      AND src.enabled
+                                      AND src.merchant_id = o.merchant_id
+                                )
+                            )
+                        )
+                  )
+            )
+            "#,
+        )
+        .bind(delivery_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("rechecking delivery interest")?;
+        Ok(wanted)
+    }
+
+    pub async fn mark_delivery_sent(
+        &self,
+        delivery_id: i64,
+        telegram_message_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE deliveries
+            SET status = 'sent',
+                attempts = attempts + 1,
+                locked_until = NULL,
+                sent_at = $2,
+                telegram_message_id = $3,
+                last_error_kind = NULL,
+                last_error_at = NULL,
+                next_attempt_at = $2
+            WHERE id = $1
+            "#,
+        )
+        .bind(delivery_id)
+        .bind(now)
+        .bind(telegram_message_id)
+        .execute(&self.pool)
+        .await
+        .context("marking delivery sent")?;
+        Ok(())
+    }
+
+    pub async fn mark_delivery_retry(
+        &self,
+        delivery_id: i64,
+        error_kind: &str,
+        next_attempt_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE deliveries
+            SET status = 'pending',
+                attempts = attempts + 1,
+                next_attempt_at = $2,
+                locked_until = NULL,
+                last_error_kind = $3,
+                last_error_at = $4
+            WHERE id = $1
+            "#,
+        )
+        .bind(delivery_id)
+        .bind(next_attempt_at)
+        .bind(error_kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("scheduling delivery retry")?;
+        Ok(())
+    }
+
+    pub async fn mark_delivery_dead(
+        &self,
+        delivery_id: i64,
+        error_kind: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE deliveries
+            SET status = 'dead',
+                attempts = attempts + 1,
+                locked_until = NULL,
+                last_error_kind = $2,
+                last_error_at = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(delivery_id)
+        .bind(error_kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("marking delivery dead")?;
+        Ok(())
+    }
+
+    pub async fn mark_delivery_canceled(
+        &self,
+        delivery_id: i64,
+        error_kind: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE deliveries
+            SET status = 'canceled',
+                locked_until = NULL,
+                last_error_kind = $2,
+                last_error_at = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(delivery_id)
+        .bind(error_kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("canceling delivery")?;
+        Ok(())
+    }
+
+    /// Mark the user's private-chat destination unreachable and cancel other
+    /// pending messages for that chat. Existing subscriptions are retained so
+    /// a later `/start` can resume delivery without rebuilding them.
+    pub async fn mark_user_unreachable(&self, chat_id: i64, now: DateTime<Utc>) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE users SET dm_reachable = FALSE WHERE dm_chat_id = $1")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await
+            .context("marking user unreachable")?;
+        sqlx::query(
+            r#"
+            UPDATE deliveries
+            SET status = 'canceled',
+                locked_until = NULL,
+                last_error_kind = 'destination_unreachable',
+                last_error_at = $2
+            WHERE destination_chat_id = $1
+              AND status = 'pending'
+            "#,
+        )
+        .bind(chat_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .context("canceling other pending deliveries for unreachable destination")?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// Classify a fetch failure for storage. Access-control failures are marked
+/// blocked, while transient and parse-adjacent failures are degraded.
+pub fn fetch_error_health(error: &FetchError) -> &'static str {
+    if error.is_access_blocked() {
+        "blocked"
+    } else {
+        "degraded"
+    }
+}
