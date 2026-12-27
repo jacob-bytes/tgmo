@@ -3,6 +3,8 @@
 > 状态：M2 功能已实现，2026-12-27 通过自动化测试。M2 仍没有使用真实 Telegram Bot Token 做人工端到端联调；公开 MVP 发布还受真实联调和许可证选择约束。
 >
 > M1 的基础安装、环境变量和故障排查见 [operations-m1.md](operations-m1.md)。本文覆盖 M2 新增能力、升级步骤和已知限制。
+>
+> 当前 M3 已增加可选的 Mini App 用户端，部署与 HTTPS 说明见 [operations-m3.md](operations-m3.md)。
 
 ## 1. M2 新增能力
 
@@ -178,7 +180,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 ```
 
-当前 57 项测试通过，另有 1 项 ignored live smoke test。与 M2 直接相关的覆盖：
+M2 当时 57 项测试通过，另有 1 项 ignored live smoke test。M3 增加认证与 API 测试后当前共 62 项，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。与 M2 直接相关的覆盖：
 
 - 频道验证、管理员鉴权、重复绑定、解绑；
 - 同频道多层级绑定但每事件只发一次；
@@ -211,7 +213,7 @@ cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
 
 - 真实 Telegram 端到端未自动验证；尤其是频道权限验证和频道错误类型映射，需要在使用真实 Token 时手工确认。
 - 许可证尚未决定，因此仍不能公开宣称项目已采用某一许可证或开始接受外部代码贡献。
-- 管理入口仍是 Bot 命令，没有 Web 管理后台或 Mini App。
+- 管理入口仍是 Bot 命令，没有 Web 管理后台；Mini App 用户端在 M3 加入，但不能执行管理员操作，见 [operations-m3.md](operations-m3.md)。
 - 管理员只能添加初始数据源；修改源间隔、增加额外数据源、配置每管理员告警偏好等仍需后续版本或受审计的管理脚本。
 - 只支持普通 HTTP/HTML 适配器；Cloudflare 挑战页不会尝试绕过。
 - 不支持多租户、付费广播或多 Bot Token；扩展发送实例前必须先设计分布式全局限速和更新领取互斥。

@@ -1,6 +1,7 @@
 mod bot;
 mod sender;
 mod verifier;
+mod web;
 mod worker;
 
 use anyhow::Context;
@@ -31,6 +32,8 @@ enum Command {
     Worker,
     /// Remove terminal delivery/alert/audit rows older than TGMO_RETENTION_DAYS.
     Prune,
+    /// Run the optional Telegram Mini App web UI and JSON API.
+    Web,
 }
 
 #[tokio::main]
@@ -73,6 +76,9 @@ async fn main() -> anyhow::Result<()> {
                 admin_audit_deleted = report.admin_audit_deleted,
                 "retention prune complete"
             );
+        }
+        Command::Web => {
+            web::run(store, config).await?;
         }
     }
     Ok(())

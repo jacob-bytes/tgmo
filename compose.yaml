@@ -67,5 +67,23 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  web:
+    build:
+      context: .
+    image: tgmo:local
+    command: ["web"]
+    environment:
+      <<: *app-environment
+      TGMO_WEB_BIND: "0.0.0.0:8080"
+      TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS: ${TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS:-86400}
+    ports:
+      # The embedded Mini App server speaks plain HTTP and must sit behind
+      # an HTTPS reverse proxy. Publish the port on loopback only.
+      - "127.0.0.1:${TGMO_WEB_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
 volumes:
   tgmo-postgres:

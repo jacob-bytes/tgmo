@@ -153,6 +153,8 @@ pub struct SourceDetail {
     pub merchant_id: i64,
     pub merchant_name: String,
     pub label: String,
+    pub health: String,
+    pub last_success_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -171,6 +173,8 @@ pub struct OfferOption {
 pub struct SubscriptionItem {
     pub id: i64,
     pub enabled: bool,
+    pub target_kind: String,
+    pub target_id: i64,
     pub target_title: String,
     pub available: bool,
 }
@@ -895,6 +899,29 @@ impl Store {
         Ok(())
     }
 
+    /// Check PostgreSQL connectivity for a readiness probe.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .context("checking PostgreSQL readiness")?;
+        Ok(())
+    }
+
+    /// Check whether a Telegram user has registered through `/start`.
+    ///
+    /// Read-only: the Mini App must not mark a blocked bot as reachable again
+    /// or update profile fields that only a direct Bot interaction should own.
+    pub async fn is_registered(&self, telegram_user_id: i64) -> Result<bool> {
+        let registered: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE telegram_user_id = $1)")
+                .bind(telegram_user_id)
+                .fetch_one(&self.pool)
+                .await
+                .context("checking user registration")?;
+        Ok(registered)
+    }
+
     /// Refresh an already registered user after a Telegram interaction without
     /// recreating a profile that the user deleted. Returns `false` when no
     /// profile exists; only `/start` uses `ensure_user` to create one.
@@ -1148,18 +1175,29 @@ impl Store {
 
         Ok(rows
             .into_iter()
-            .map(|row| SubscriptionItem {
-                id: row.id,
-                enabled: row.enabled,
-                target_title: row.target_title.unwrap_or_else(|| {
-                    format!(
-                        "target({},{},{})",
-                        row.merchant_id.unwrap_or_default(),
-                        row.source_id.unwrap_or_default(),
-                        row.offer_id.unwrap_or_default()
-                    )
-                }),
-                available: row.available.unwrap_or(false),
+            .map(|row| {
+                let (target_kind, target_id) = if let Some(id) = row.merchant_id {
+                    ("merchant".to_owned(), id)
+                } else if let Some(id) = row.source_id {
+                    ("source".to_owned(), id)
+                } else {
+                    ("offer".to_owned(), row.offer_id.unwrap_or_default())
+                };
+                SubscriptionItem {
+                    id: row.id,
+                    enabled: row.enabled,
+                    target_kind,
+                    target_id,
+                    target_title: row.target_title.unwrap_or_else(|| {
+                        format!(
+                            "target({},{},{})",
+                            row.merchant_id.unwrap_or_default(),
+                            row.source_id.unwrap_or_default(),
+                            row.offer_id.unwrap_or_default()
+                        )
+                    }),
+                    available: row.available.unwrap_or(false),
+                }
             })
             .collect())
     }
@@ -1200,7 +1238,9 @@ impl Store {
     pub async fn enabled_source_detail(&self, source_id: i64) -> Result<Option<SourceDetail>> {
         sqlx::query_as::<_, SourceDetail>(
             r#"
-            SELECT s.id, s.merchant_id, m.name AS merchant_name, s.label
+            SELECT
+                s.id, s.merchant_id, m.name AS merchant_name, s.label,
+                s.health, s.last_success_at
             FROM sources s
             JOIN merchants m ON m.id = s.merchant_id
             WHERE s.id = $1 AND s.enabled AND m.enabled

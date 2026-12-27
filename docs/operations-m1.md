@@ -2,7 +2,7 @@
 
 > 状态：M1 纵向切片已实现，2026-12-27 通过自动化测试。该阶段只有 Bot 私信投递，频道发布在 M2 加入。
 >
-> 本文保留为 M1 基础安装与历史记录。频道、管理员告警和 5,000 条队列测试见当前版本的 [M2 实现与运行说明](operations-m2.md)。
+> 本文保留为 M1 基础安装与历史记录。频道、管理员告警和 5,000 条队列测试见 [M2 实现与运行说明](operations-m2.md)；当前 Mini App 的部署与 HTTPS 说明见 [M3 实现与运行说明](operations-m3.md)。
 
 ## 1. M1 已实现
 
@@ -26,7 +26,7 @@
 
 - Telegram 频道绑定、频道发布、频道失权诊断（M2）。
 - 数据源或频道异常时主动私信提醒管理员（M2；目前管理员主动查看诊断）。
-- Mini App、管理后台、图片或按钮式通知模板。
+- Mini App（M3 已加入用户端，见 [operations-m3.md](operations-m3.md)）、管理后台、图片或按钮式通知模板。
 - 管理员添加第二个数据源、修改轮询间隔、单独停用数据源或彻底删除商家。当前 `/admin add_whmcs` 会创建一个初始品类数据源；移除商家目前以停用表示。
 - 浏览器抓取。当前只支持普通 HTTP/HTML 适配器。
 - 每用户命令速率限制、分布式多 Notifier 限速。
@@ -49,12 +49,13 @@ docker compose up --build -d
 docker compose logs -f migrate bot worker
 ```
 
-Compose 包含四个服务：
+Compose 包含以下服务；M1 当时只有前四个，M3 增加了可选的 `web`（见 [operations-m3.md](operations-m3.md)）：
 
 - `postgres`：PostgreSQL 16，数据存放在命名卷 `tgmo-postgres`，端口只绑定到 `127.0.0.1`。
 - `migrate`：同一应用镜像执行 `tgmo migrate`。
 - `bot`：等待迁移成功后运行 Bot。
 - `worker`：等待迁移成功后运行共享监控和通知发送。
+- `web`：等待迁移成功后运行可选的 Mini App 用户端，仅在本机回环地址发布端口，生产环境需 HTTPS 反向代理。
 
 `.env.example` 中的 `DATABASE_URL` 使用 `127.0.0.1`，便于本机直接运行 Cargo；Compose 服务内的应用环境会改用 `postgres` 服务名，不需要手改这两个位置。
 
@@ -156,7 +157,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 ```
 
-M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2，共 57 项测试通过，见 [M2 实现与运行说明](operations-m2.md#7-测试与验证)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、退订复核、队列取代和租约恢复等路径。
+M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 Mini App 切片，共 62 项测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、退订复核、队列取代、租约恢复、Telegram `initData` 校验和 Mini App API 等路径。
 
 真实站点 smoke test（会产生一次公网请求并遵守 robots.txt）：
 

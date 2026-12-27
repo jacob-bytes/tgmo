@@ -1,0 +1,242 @@
+# M3 实现与运行说明（Mini App 用户端）
+
+> 状态：M3 首个切片已实现，2026-12-27 通过自动化测试和本地 HTTP/浏览器流程验证。尚未使用真实 Telegram 客户端和真实 Bot Token 做端到端验证；许可证也尚未确定。
+>
+> M1 的基础安装见 [operations-m1.md](operations-m1.md)，M2 的频道和管理员告警见 [operations-m2.md](operations-m2.md)。本文覆盖可选的 Telegram Mini App 用户端。
+
+## 1. 本次范围
+
+- 新增可选子命令 `tgmo web`，使用 axum 提供 Mini App 页面和 JSON API。
+- 提供 `/healthz` 进程存活检查和 `/readyz` PostgreSQL 就绪检查；两者都不代表商家数据源健康。
+- 每个 API 请求验证 Telegram `initData` 的 HMAC 签名与 `auth_date` 时效；不信任 URL 查询参数或客户端提交的用户 ID。
+- 已注册用户可浏览已启用的商家、品类和商品，查看当前确认库存状态、库存数量（若有）、最近确认时间和数据源健康。
+- 已注册用户可查询自己的订阅，并添加、暂停、恢复或取消订阅。
+- 内置原生 HTML/CSS/JS 前端，支持 Telegram 主题、返回按钮、加载/空态/错误提示和取消确认；没有 Node 构建步骤。
+- 不包含：Web 管理后台、管理员 Web 操作、高级筛选、价格/计费周期/地区展示、分页、自动刷新、多语言和自动购买。
+
+M3 不新增数据库迁移或表。Mini App 复用 M2 的 `subscriptions`、目录和库存表，不改变抓取、事件、投递和限速语义。
+
+## 2. 运行前提
+
+- 已有可用的 PostgreSQL，并已执行 `tgmo migrate`（M2 数据库可直接使用）。
+- 有效的 `TELEGRAM_BOT_TOKEN`。`tgmo web` 用它验证 `initData`，必须与 Bot 进程使用同一个 Token。
+- 用户必须先在 Bot 私聊中发送 `/start` 完成注册；Mini App 不会创建用户。
+- 生产环境需要一个指向本服务的 HTTPS 域名和反向代理。Telegram 只通过 HTTPS 打开 Mini App；本服务不终止 TLS。
+- 只有 Bot 管理员可以在 Bot 命令中管理商家和频道；Mini App 登录用户不能执行管理员操作，即使 `/api/me` 返回 `is_admin: true`。
+
+## 3. 配置与运行
+
+### 3.1 Docker Compose
+
+Compose 增加了 `web` 服务，等待 `migrate` 成功后启动：
+
+```yaml
+web:
+  command: ["web"]
+  environment:
+    TGMO_WEB_BIND: "0.0.0.0:8080"
+  ports:
+    - "127.0.0.1:${TGMO_WEB_PORT:-8080}:8080"
+```
+
+容器内监听 `0.0.0.0:8080`，宿主机端口只绑定 `127.0.0.1`。这避免把明文 HTTP 端口暴露到公网；对外由反向代理提供 HTTPS。
+
+```bash
+cp .env.example .env
+# 编辑 .env：至少替换 TELEGRAM_BOT_TOKEN 和数据库密码
+docker compose up -d --build
+docker compose logs -f web
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+如果只使用其他进程，可以不启动 `web`：
+
+```bash
+docker compose up -d bot worker
+docker compose stop web
+```
+
+注意 `docker compose up -d bot worker` 会启动依赖的 `postgres` 和 `migrate`，但不会启动 `web`。不要同时运行两个 `bot` 轮询实例或两个 `worker`。
+
+### 3.2 Cargo 本地运行
+
+```bash
+cp .env.example .env
+# 编辑 .env：TELEGRAM_BOT_TOKEN、DATABASE_URL 等
+cargo run -p tgmo -- migrate
+cargo run -p tgmo -- web
+```
+
+默认只监听 `127.0.0.1:8080`。开发者可以直接访问 `http://127.0.0.1:8080/healthz`，但在普通浏览器中打开 `/` 会因为没有 Telegram 提供的 `WebApp.initData` 而显示“无法获取登录信息”。要测试真实界面，需要通过 Telegram 打开，或使用测试挂具注入签名测试数据。
+
+### 3.3 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | 无 | `web` 进程必填，用于验证 `initData`。必须与 `bot` 相同；为空时 `web` 拒绝启动。更换 Token 后需重启所有使用它的进程。 |
+| `TGMO_WEB_BIND` | `127.0.0.1:8080` | `web` 进程监听地址；不能为空。Compose 会覆盖为容器内 `0.0.0.0:8080`。 |
+| `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS` | `86400` | `initData` 最大有效年龄，允许 60–604800 秒。超出范围时 `web` 拒绝启动。 |
+| `TGMO_WEB_PORT` | `8080` | 仅 Compose 使用的宿主机发布端口；进程本身不读取该变量。 |
+| `TGMO_ADMIN_IDS` | 空 | `web` 不要求配置；只影响 `/api/me` 的 `is_admin` 标志，当前没有管理员 Web 功能。 |
+| `DATABASE_URL` | 无 | PostgreSQL 连接串；Compose 自动指向 `postgres` 服务。 |
+
+这仍然不替代 M1/M2 的抓取、通知和频道相关配置。
+
+## 4. HTTPS 反向代理
+
+公开 Mini App 前，必须让 HTTPS 域名通过反向代理指向 `127.0.0.1:8080`（或容器网络中的 `web:8080`），并使用受 Telegram 客户端信任的证书。不要直接把 8080 端口暴露到公网。
+
+### 4.1 Caddy
+
+```caddyfile
+tgmo.example.com {
+    encode gzip
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Caddy 会自动申请和续期证书。反向代理需要把 `X-Telegram-Init-Data` 请求头原样转发，不能剥离或改写。
+
+### 4.2 Nginx
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name tgmo.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/tgmo.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/tgmo.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+证书路径、域名和 TLS 参数需要按实际环境替换；HTTP 端口应重定向到 HTTPS。若反向代理和 TGMO 都在 Compose 中，`proxy_pass` 应改为 `http://web:8080`，并放在同一 Docker 网络。
+
+`X-Telegram-Init-Data` 是持有者凭据。不要配置反向代理把该请求头写入访问日志或错误日志；如果怀疑泄露，应通过 BotFather 重置 Bot Token 并重启 Bot、Worker 和 Web。API 响应带 `Cache-Control: no-store`，反向代理也不应缓存 `/api/`。
+
+## 5. BotFather 配置
+
+BotFather 的 Mini App 和菜单按钮需要管理员手工配置，本仓库的 Bot 不会自动调用接口修改菜单。
+
+1. 先部署可通过 HTTPS 访问的站点，并在 Telegram 之外确认证书有效。
+2. 在 BotFather 中用 `/newapp`（或 `/myapps` 管理已有应用）创建 Mini App：选择对应的 Bot，填写标题、说明、图片、HTTPS URL（使用域名根路径，例如 `https://tgmo.example.com/`）和短名称。创建后可得到 `https://t.me/<bot_username>/<short_name>` 形式的直接链接。
+3. 如需把 Mini App 放到 Bot 菜单，使用 BotFather 的 `/mybots` → 选择 Bot → Bot Settings → Menu Button（也可使用 `/setmenubutton`），设置按钮标题和同一个 HTTPS URL。
+4. 使用 Mini App 的用户必须先与该 Bot 私聊并发送 `/start`；首次打开时如果尚未注册，会看到“先在 Bot 里发送 /start”的提示。
+
+BotFather 的菜单名称和交互可能随 Telegram 更新而变化；以当前 BotFather 界面为准。以后更换域名或路径时，需要重新更新 Mini App 和菜单按钮的 URL。
+
+## 6. 身份校验与访问控制
+
+前端从 Telegram 官方 WebApp SDK 取得 `Telegram.WebApp.initData`，并在每次 API 请求中放在 `X-Telegram-Init-Data` 请求头。服务端：
+
+1. 解析 URL 编码字段，拒绝重复字段。
+2. 取除 `hash` 外的所有字段（`signature` 必须保留在 data-check-string 中），按 key 排序后用 `\n` 连接成 `key=value`。
+3. 用 Bot Token 计算 `secret = HMAC-SHA256("WebAppData", token)`，再计算 `HMAC-SHA256(secret, data-check-string)`，以常量时间比较 `hash`。
+4. 检查 `auth_date`：超过 `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS` 或处于未来 60 秒以上则拒绝。
+5. 只从验证后的 `user` JSON 中取数字用户 ID。`first_name` 只用于展示，用户名不作为身份依据。
+
+服务端不设置 cookie、不保存服务器会话、不启用 CORS；每个 API 请求都独立验证。`/api/me` 用这个身份检查用户是否已注册，但不会创建用户；目录和订阅 API 对未注册用户返回 `not_registered`。
+
+打开 Mini App 也不会更新 `dm_reachable` 或 Bot 资料，不把用户屏蔽过的 Bot 重新标记为可达；只有用户再次在 Bot 中发送 `/start` 才恢复私信可达状态。
+
+Mini App 没有管理员操作。`/api/me` 的 `is_admin` 仅供显示或后续扩展，不是 Web 管理入口。服务端会拒绝任何试图把客户端 ID 当作身份凭据的请求。
+
+由于没有一次性 nonce，合法的 `initData` 在有效期内可以被同一持有者重放；因此必须使用 HTTPS、避免把请求头写入日志，并保持较小的 `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS`。调整有效期后需重启 `web`。
+
+业务处理返回的错误使用 JSON `{ "code": "...", "message": "..." }`：
+
+| HTTP 状态 | 典型 `code` | 含义 |
+|---|---|---|
+| 401 | `unauthorized` | 缺少 `initData`、签名无效、格式错误或已过期。 |
+| 403 | `not_registered` | 身份有效，但尚未在 Bot 中 `/start`。 |
+| 400 | `bad_request` | 目标类型、ID 或订阅 ID 非法。 |
+| 404 | `not_found` | 目标未启用/不存在，或订阅不属于当前用户。 |
+| 500 | `internal` | 数据库或未预期错误；细节只写服务端日志。 |
+
+请求体不是合法 JSON、`Content-Type` 不正确等提取器错误可能由 axum 直接返回其默认的 400/415 响应，而不使用上表格式；界面自己的请求始终发送合法 JSON。
+
+## 7. API
+
+静态页面和 `/healthz` 不需要 API 认证；`/api/*` 的认证要求如下：
+
+| 方法与路径 | 认证 | 说明 |
+|---|---|---|
+| `GET /healthz` | 无 | 进程存活探测，返回 `{"status":"ok"}`；不检查数据库，也不代表目录数据可读。 |
+| `GET /readyz` | 无 | PostgreSQL 连通性探测：可用时返回 200 和 `{"status":"ready"}`，数据库不可用时返回 503 和 `{"status":"unavailable"}`；不检查数据源或 Telegram。 |
+| `GET /`、`GET /app.js`、`GET /styles.css` | 无 | 内嵌页面与静态资源。 |
+| `GET /api/me` | 有效 `initData` | 返回 `registered`、`is_admin`、`user_id`、`first_name`、`username`；不创建用户。 |
+| `GET /api/catalog/merchants` | 已注册 | 已启用的商家列表（`id`、`slug`、`name`）。 |
+| `GET /api/catalog/merchants/{id}` | 已注册 | 已启用商家及其已启用品类列表。 |
+| `GET /api/catalog/sources/{id}` | 已注册 | 已启用品类及其可见、启用商品；包含数据源健康和最近成功时间、当前确认库存状态、数量（若有）和最近确认时间。 |
+| `GET /api/subscriptions` | 已注册 | 当前用户的订阅列表，包含目标类型、目标 ID、标题、启用状态和可用状态。 |
+| `POST /api/subscriptions` | 已注册 | 请求体 `{"target_kind":"merchant|source|offer","target_id":123}`；返回 `{"id": ...}`。重复添加同一目标返回已有订阅 ID。 |
+| `PATCH /api/subscriptions/{id}` | 已注册 | 请求体 `{"enabled": true|false}`；只能修改当前用户自己的订阅；成功返回 204。 |
+| `DELETE /api/subscriptions/{id}` | 已注册 | 只能删除当前用户自己的订阅；成功返回 204，不删除用户资料。 |
+
+`target_kind` 也接受 `category` 作为 `source` 的别名。`target_id` 必须为正整数；目标必须已启用且属于当前用户可订阅的范围。列表只读取数据库，不触发抓取或 Telegram 调用。商品页链接只在用户主动点击时打开商家的 HTTP(S) 页面，并带有 `noopener noreferrer`。
+
+## 8. 界面与数据语义
+
+- 页面按“商家 → 品类 → 商品”浏览；商品卡片显示“有货/缺货/未知”、库存数量（若有）和最近确认时间。未知不会被显示为缺货。
+- 数据源健康不是 `healthy` 时，商品页会提示以下状态可能已过期；没有成功检查时也会明确提示。
+- “我的订阅”页支持暂停、恢复和取消；取消前使用 Telegram 原生确认框。订阅目标被停用或删除时显示不可用，不会假装仍在监控。
+- Bot 私信与 Mini App 操作同一个 `subscriptions` 表，没有订阅副本。暂停、取消或 `/delete_me` 后尚未发送的通知仍由 Worker 的发送前复核取消；Mini App 的取消订阅不等于删除资料。
+- Mini App 只提供现有库存状态和最近确认时间，不保证下单时仍有货，也不提供购买、加购物车或下单能力。
+- 页面在打开、导航和操作后查询 API，不会自动轮询刷新；需要最新状态时重新打开或切换页面。当前没有分页。
+
+请求和响应模型由 `tgmo-core` 的领域/存储层提供；数据库约束、事件、投递和去重规则与 M1/M2 相同。Mini App 不改变抓取频率、频道发布、管理员告警或保留期清理。
+
+## 9. 测试与验证
+
+本地或 CI：
+
+```bash
+export DATABASE_URL=postgres://tgmo:change-me-please@127.0.0.1:5432/tgmo
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+```
+
+当前 62 项测试通过，另有 1 项默认 ignored 的实时站点 smoke test。M3 新增 5 项：
+
+- 4 项 `telegram_auth` 单元测试：包含 `signature` 字段的正确签名、逐字段篡改、缺失 hash、重复字段、过期时间和未来时间。
+- 1 项 Mini App API 集成测试：无 header、错误 Token、过期 `initData` 返回 401；未注册用户的 `/api/me` 不创建用户且目录返回 403；已注册用户的目录、订阅新增/查询/暂停/删除、`/healthz`/`/readyz` 和 CSP 响应头。
+
+本次实现还用真实本地 HTTP 进程做了手工冒烟：使用合成测试 Token、独立 PostgreSQL 数据库和签名测试数据验证了健康检查、静态资源、安全响应头、`/api/me`、目录、未注册 403、订阅全生命周期和 204 响应。随后用无头 Chrome 和 Telegram SDK 测试桩走通了商家、品类、商品浏览，订阅、暂停、取消，未注册提示页，返回导航，390px 和 320px 宽度及深色主题；测试中没有页面异常、控制台错误或横向溢出。该浏览器测试使用注入的测试 `initData`，不是真实 Telegram 客户端。
+
+未验证的部分：
+
+- 没有真实 Telegram 客户端、BotFather 和真实 Bot Token 的端到端测试；原生弹出确认框、Telegram 返回按钮的真实行为、真实 `initData` 注入和菜单按钮仍需人工确认。
+- 当前实现环境没有 Docker CLI，`web` 的 Compose 服务只做了 YAML 解析，没有实际执行 `docker compose up`。
+- 真实 HTTPS 反向代理和证书签发没有在仓库自动化测试中覆盖，需要部署时验证。
+
+## 10. 故障排查
+
+- **所有 API 都返回 401：** 从 Telegram 重新打开 Mini App；检查 `tgmo web` 与 Bot 是否使用同一个 `TELEGRAM_BOT_TOKEN`，确认没有在 BotFather 更换 Token 后忘记重启 `web`；确认反向代理没有剥离 `X-Telegram-Init-Data`；检查系统时钟和 `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS`。
+- **看到“先在 Bot 里发送 /start”：** 该 Telegram 用户尚未注册。先在 Bot 私聊发送 `/start`，再点重试或重新打开。
+- **页面打不开或一直加载：** 本地先访问 `http://127.0.0.1:8080/healthz` 和 `/readyz`；确认 Compose 中 `web` 已启动、数据库可用、端口映射和反向代理转发一致。HTTPS 证书必须受 Telegram 客户端信任。
+- **Telegram 拒绝 Mini App URL：** 确认 URL 使用 HTTPS、可从手机网络访问，并与 BotFather 中填写的一致；确认菜单按钮 URL 已保存。
+- **目录为空：** 商家或数据源未启用，或商品未建立可见关联；Mini App 只读取数据库。检查管理员 Bot 的 `/admin merchants` 和 `/admin sources`，并确认 Worker 正在运行。
+- **状态时间看起来过期：** 页面会在数据源异常时保留并标注上次确认状态；检查 Worker 和 `/admin sources`。页面本身不会自动刷新。
+- **Token 或 `initData` 泄露：** 立即停止使用该 Token，通过 BotFather 重置并更新所有进程的环境变量；清理或限制代理访问日志。不要把 `X-Telegram-Init-Data` 或包含它的 HAR、日志提交到仓库。
+- **管理员在 Mini App 中没有管理功能：** 这是当前设计。管理员继续使用 Bot 的 `/admin` 命令。
+
+## 11. 已知限制
+
+- 真实 Telegram 端到端和真实频道/菜单验证未完成；自动化以合成 Token、测试签名和模拟 Telegram 身份为主。
+- 当前环境没有实际运行 Docker Compose；只验证了 YAML 结构。
+- 没有 Web 管理后台、管理员 Web 操作、高级筛选、价格/计费周期/地区展示、分页、自动刷新或多语言。
+- `/healthz` 只表示进程可响应；依赖可用性看 `/readyz`，但它也只检查数据库连通性，不代表商家数据源可解析。
+- Web API 没有独立的用户限流；依赖 Telegram `initData` 校验和合理部署，建议在反向代理层配置请求速率限制。Bot 命令的节流不会自动限制 Mini App 请求。
+- API 每次返回完整目录/订阅列表，当前没有分页；商家和商品很多时响应会变大。
+- 前端和 API 都按域名根路径（`/`、`/app.js`、`/styles.css`、`/api/...`）提供，当前不支持部署在子路径下；若需要子路径前缀，必须先修改资源与 API 路径。
+- 没有服务器会话或一次性 nonce；合法 `initData` 在一定有效期内可被持有者重放。必须依靠 HTTPS、日志保护和较短的时效控制风险。
+- 许可证仍未确定，公开部署前仍需完成真实端到端验收。

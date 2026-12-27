@@ -7,3 +7,4 @@ pub mod http;
 pub mod monitor;
 pub mod notify;
 pub mod store;
+pub mod telegram_auth;
