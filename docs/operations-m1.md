@@ -64,7 +64,7 @@ sudo bash /tmp/tgmo-install.sh
 
 ```bash
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
-sudo bash /tmp/tgmo-install.sh --version v0.1.1   # 替换为实际 tag
+sudo bash /tmp/tgmo-install.sh --version v0.1.2   # 替换为实际 tag
 sudo bash /tmp/tgmo-install.sh --upgrade
 sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 ```

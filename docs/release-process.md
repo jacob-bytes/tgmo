@@ -17,9 +17,9 @@
 3. 创建并推送 tag：
 
    ```bash
-   git tag -a v0.1.1 -m "TGMO v0.1.1"
+   git tag -a v0.1.2 -m "TGMO v0.1.2"
    git push origin main
-   git push origin v0.1.1
+   git push origin v0.1.2
    ```
 
 4. 打开 GitHub Actions 的 `release` 工作流，确认测试、两个架构的构建和 `publish` job 都成功。
@@ -47,7 +47,7 @@
 最少检查下载和校验路径：
 
 ```bash
-base=https://github.com/jacob-bytes/tgmo/releases/download/v0.1.1
+base=https://github.com/jacob-bytes/tgmo/releases/download/v0.1.2
 mkdir /tmp/tgmo-release-check
 cd /tmp/tgmo-release-check
 curl -fsSLO "$base/tgmo-linux-x86_64.tar.gz"

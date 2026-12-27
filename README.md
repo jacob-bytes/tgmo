@@ -4,7 +4,7 @@
 
 TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页，识别明确确认的“缺货 → 有货”变化，通过 Telegram Bot 私信或频道通知订阅者；可选 Mini App 用户端用于浏览当前确认库存和管理订阅。
 
-> **当前状态：0.1.1 早期版本。** 自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验和订阅 API（89 项通过，另有 1 项默认忽略的实时站点 smoke test）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
+> **当前状态：0.1.2 早期版本。** 自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验和订阅 API（89 项通过，另有 1 项默认忽略的实时站点 smoke test）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
 
 ## Mini App 截图
 
@@ -50,7 +50,7 @@ sudo bash /tmp/tgmo-install.sh
 | `--upgrade` | 显式升级已有安装；默认升级到最新普通 release，也可配合 `--version` 指定目标 | 目标版本必须严格高于已安装版本；同版本重装和降级会被拒绝；需已有安装 |
 | `--with-web` | 额外启用并启动 `tgmo-web.service`，提供 Mini App 页面和 API | 默认不启用；需要另行配置 HTTPS 反向代理和 BotFather |
 | `--with-prune` | 额外启用并启动 `tgmo-prune.timer`，每天按保留期清理终态历史 | 默认不启用 |
-| `--version <tag>` | 安装指定发布版本，例如 `v0.1.1`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
+| `--version <tag>` | 安装指定发布版本，例如 `v0.1.2`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
 | `-h`、`--help` | 显示安装器帮助并退出 | 不修改系统 |
 
 例如，同时启用 Mini App 和每日清理：
@@ -62,7 +62,7 @@ sudo bash /tmp/tgmo-install.sh --with-web --with-prune
 指定版本安装或重装：
 
 ```bash
-sudo bash /tmp/tgmo-install.sh --version v0.1.1
+sudo bash /tmp/tgmo-install.sh --version v0.1.2
 ```
 
 ### 关于 `--with-web`：Mini App 页面在哪里？
@@ -99,7 +99,7 @@ sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 
 升级会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态，停止旧服务、替换二进制和 systemd 单元、执行数据库迁移，再启动服务。升级前请先备份数据库并查看目标版本 release notes；迁移失败时不会自动回退旧二进制或数据库。
 
-数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本只有 `v0.1.0` 和 `v0.1.1`，尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
+数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本有 `v0.1.0`、`v0.1.1` 和 `v0.1.2`，迁移文件相同，后两个版本未新增迁移；尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
 
 ## Telegram Bot 与频道配置
 
