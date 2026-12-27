@@ -13,7 +13,7 @@ TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续�
 - 系统发现明确的补货变化后，向 Bot 私信或 Telegram 频道发送通知。
 - 可选的 Telegram Mini App 用户端复用同一订阅与投递语义，不承担独立推送通道。
 - 在几千名订阅者的规模下稳定运行，热门通知优先通过频道一对多发布。
-- 默认自托管只需要一个应用镜像和 PostgreSQL。
+- 默认自托管只需要一个 `tgmo` 二进制和 PostgreSQL，由 systemd 管理。
 
 ## 明确不做
 
@@ -29,7 +29,7 @@ TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续�
 |---|---|
 | [M3 Mini App 实现与运行说明](docs/operations-m3.md) | 当前版本的 Mini App、HTTPS 反向代理、BotFather 配置、API 与测试 |
 | [M2 实现与运行说明](docs/operations-m2.md) | 频道设置、管理员告警、升级、测试和已知限制 |
-| [M1 实现与运行说明](docs/operations-m1.md) | 基础安装、Docker Compose、M1 命令、环境变量和故障排查 |
+| [M1 实现与运行说明](docs/operations-m1.md) | 二进制构建、systemd 安装、M1 命令、环境变量和故障排查 |
 | [产品需求与范围](docs/requirements.md) | 角色、功能需求、非功能需求和 MVP 验收条件 |
 | [系统架构](docs/architecture.md) | 组件、运行形态、数据流和系统不变量 |
 | [数据模型](docs/data-model.md) | 核心实体、库存状态机和一致性约束 |
@@ -45,6 +45,7 @@ TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续�
 - 存储：PostgreSQL 是唯一的事实来源，同时承担任务队列和事件 Outbox。
 - 抓取：优先 HTTP 与 HTML 解析；确有必要的动态页面才使用浏览器自动化。
 - Telegram：Bot 私信承担精确订阅，频道承担一对多发布；不使用多个 Bot Token 规避限速。
+- 部署：单个 `tgmo` 二进制 + systemd 单元；当前不提供容器或 Compose 部署。
 - MVP 不引入 Redis；默认只运行一个 Bot 轮询实例和一个通知发送实例。
 
 ## 当前能力（M1 + M2 + M3 Mini App 用户端）
@@ -54,7 +55,8 @@ TGMO 是一个开源的 **IDC 库存监控与 Telegram 通知引擎**：持续�
 - 管理员绑定频道并通过 Telegram 验证发帖权限；频道按事件去重发布，失权时自动暂停并告警。
 - 数据源持续失败/访问受限、解析降级、频道失权和投递死信进入管理员告警队列。
 - 解绑、退订、暂停、删除资料后的发送前复核；较新补货取代旧待发送补货；过期待发送通知取消。
-- PostgreSQL 迁移、Docker Compose、CI 和自动化测试（含 5,000 条私信队列验证）。
+- PostgreSQL 迁移、systemd 单元、CI 和自动化测试（含 5,000 条私信队列验证）。
+- [deploy/systemd/](deploy/systemd/) 提供 migrate、bot、worker、可选 web 与 prune 定时器；当前不提供容器部署。
 - 可配置保留期的 `tgmo prune` 清理终态历史；`/delete_me` 立即删除个人资料和订阅。
 - 可选 `tgmo web` 提供内置 Telegram Mini App 用户端：每个 API 请求校验 Telegram `initData` 的签名与时效；只查询 PostgreSQL 中的目录和订阅，不抓取商家、不发送 Telegram 消息；未注册用户会看到先发送 `/start` 的提示。
 - 自动化测试覆盖 `initData`、目录与订阅 API、未注册门禁、CSP 和原有 M1/M2 行为（共 62 项通过，另有 1 项 ignored 实时站点 smoke test）。

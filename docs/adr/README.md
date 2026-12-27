@@ -10,5 +10,6 @@
 | [0004](0004-monitoring-access-policy.md) | 适配器边界与不绕过访问控制 | 已接受 |
 | [0005](0005-bot-first-ui.md) | Bot 命令优先，Mini App 后置 | 已接受（界面范围由 0006 扩展） |
 | [0006](0006-miniapp-web.md) | Mini App 用户端使用独立 web 进程与每请求 initData 校验 | 已接受 |
+| [0007](0007-binary-systemd-deployment.md) | 采用单二进制 + systemd 部署，暂不提供容器部署 | 已接受 |
 
 待决定事项见 [open-questions.md](../open-questions.md)，不属于已接受决策。

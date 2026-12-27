@@ -1,0 +1,26 @@
+[Unit]
+Description=TGMO retention prune
+Wants=network-online.target
+After=network-online.target postgresql.service tgmo-migrate.service
+Requires=tgmo-migrate.service
+
+[Service]
+Type=oneshot
+User=tgmo
+Group=tgmo
+EnvironmentFile=/etc/tgmo/tgmo.env
+ExecStart=/usr/local/bin/tgmo prune
+TimeoutStartSec=600
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

@@ -1,6 +1,6 @@
 # 系统架构
 
-> 状态：基线，M1 + M2 已落地；M3 的 Mini App 用户端已作为可选的 `web` 进程实现。本文定义 MVP 的组件边界与系统不变量。相关决策见 `docs/adr/`。
+> 状态：基线，M1 + M2 已落地；M3 的 Mini App 用户端已作为可选的 `web` 进程实现。当前部署方式为单二进制 + systemd（[ADR 0007](adr/0007-binary-systemd-deployment.md)）。本文定义 MVP 的组件边界与系统不变量。相关决策见 `docs/adr/`。
 
 ## 1. 约束来源
 
@@ -51,6 +51,8 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 
 `tgmo web` 只通过 PostgreSQL 读取目录与订阅，不参与抓取和通知发送；它不改变默认的单 Bot 轮询和单 Notifier 约束。
 
+生产部署由 systemd 管理同一个二进制的子命令：先运行 `tgmo-migrate.service`，再运行常驻的 `tgmo-bot.service` 和 `tgmo-worker.service`；`tgmo-web.service` 与 `tgmo-prune.timer` 可选。部署细节见 [M1 运行说明](operations-m1.md)。
+
 ### 2.1 Bot
 
 - 通过 teloxide 接收更新，校验 Chat 类型、管理员身份和回调数据。
@@ -95,12 +97,19 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 ### 2.6 Web 与 Mini App
 
 - M3 起，`tgmo web` 提供可选的 Telegram Mini App 用户端：浏览已启用的商家、品类和商品，查看当前确认库存状态、库存数量（若可获得）和最近确认时间，并查询、添加、暂停、恢复或取消自己的订阅。
-- Web 进程与 Bot、Worker 使用同一镜像和领域/存储层，但独立运行；它不抓取商家页面、不直接调用 Telegram 发送消息、不运行监控或 Notifier。默认部署仍只有一个 Bot 轮询实例和一个 Notifier。
+- Web 进程与 Bot、Worker 使用同一个 `tgmo` 二进制和领域/存储层，但独立运行；它不抓取商家页面、不直接调用 Telegram 发送消息、不运行监控或 Notifier。默认部署仍只有一个 Bot 轮询实例和一个 Notifier。
 - 前端是编译进二进制的原生 HTML/CSS/JS，没有独立 Node 构建或 CDN 依赖（Telegram 官方 WebApp SDK 除外）。服务只提供同源 API，不设置 CORS，也不使用 cookie 或服务器会话。
 - 每个 `/api/*` 请求都验证 `X-Telegram-Init-Data` 的 Telegram HMAC 与 `auth_date` 时效；用户身份只取签名数据中的数字用户 ID。`/api/me` 不创建用户，目录和订阅 API 只对已通过 Bot `/start` 注册的用户开放。
 - `web` 提供 `/healthz` 进程存活检查和 `/readyz` PostgreSQL 就绪检查；它们不代表某个商家的数据源健康，后者仍由数据源状态和告警展示。
 - 服务默认只在回环地址提供 HTTP；生产环境必须通过 HTTPS 反向代理暴露给 Telegram。BotFather 的 Mini App/菜单按钮配置是手工运维步骤。
 - 当前不包含 Web 管理后台、高级筛选、Web 端管理员操作或独立推送通道。
+
+### 2.7 部署形态
+
+- 生产部署以 systemd 管理同一个 `tgmo` 二进制的子命令：`tgmo-migrate.service` 先以 oneshot 方式执行迁移，`tgmo-bot.service` 和 `tgmo-worker.service` 常驻，`tgmo-web.service` 与 `tgmo-prune.timer` 可选。
+- 配置由权限受限的 `/etc/tgmo/tgmo.env` 通过 systemd `EnvironmentFile` 注入；PostgreSQL 由主机或外部服务提供，不由仓库的部署单元安装。
+- 仓库当前只提供二进制 + systemd 部署，不提供容器镜像或 Compose 文件；该决定见 [ADR 0007](adr/0007-binary-systemd-deployment.md)。
+- CI 继续使用 GitHub Actions 配置的 PostgreSQL 测试服务运行自动化测试；它不参与生产部署。
 
 ## 3. 端到端数据流
 
@@ -159,7 +168,7 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 - **更多订阅者：** 优先增加频道发布，减少需要逐个调用的私信；抓取侧不变。
 - **更多商家/页面：** 增加 Worker 或抓取实例，并共享同一 PostgreSQL；必须保留每数据源单飞、每域名的并发限制。
 - **通知队列需要水平扩展：** 先实现共享全局限速与单活跃轮询约束，再引入 Redis 等共享状态；不能简单多开进程或 Bot Token。
-- **启用浏览器抓取：** 独立 Worker/容器，独立资源限制，不改变通知进程的可靠性预算。
+- **启用浏览器抓取：** 独立 Worker 进程（可使用单独的 systemd 单元或主机），独立资源限制，不改变通知进程的可靠性预算。
 - **界面扩展：** Mini App 已作为独立 `web` 进程实现；后续若增加管理后台，应同样复用领域/存储层，不复制业务规则，也不把抓取或发送放进 Web 请求路径。
 
 ## 7. 可观测性

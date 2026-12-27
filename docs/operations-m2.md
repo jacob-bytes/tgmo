@@ -2,7 +2,7 @@
 
 > 状态：M2 功能已实现，2026-12-27 通过自动化测试。M2 仍没有使用真实 Telegram Bot Token 做人工端到端联调；公开 MVP 发布还受真实联调和许可证选择约束。
 >
-> M1 的基础安装、环境变量和故障排查见 [operations-m1.md](operations-m1.md)。本文覆盖 M2 新增能力、升级步骤和已知限制。
+> M1 的二进制 + systemd 基础安装、环境变量和故障排查见 [operations-m1.md](operations-m1.md)。本文覆盖 M2 新增能力、升级步骤和已知限制。
 >
 > 当前 M3 已增加可选的 Mini App 用户端，部署与 HTTPS 说明见 [operations-m3.md](operations-m3.md)。
 
@@ -30,13 +30,28 @@
 
 它新增频道、频道订阅和管理员告警表，并扩展投递表的目的地类型约束。M1 的商家、数据源、商品、用户、私信订阅、事件和已有投递记录保留。
 
-升级前建议先备份，再停止写入进程并执行：
+升级应用时先构建或复制新二进制，再按以下顺序操作（systemd 安装与路径见 [operations-m1.md](operations-m1.md#4-用二进制和-systemd-部署)）：
 
 ```bash
-docker compose stop bot worker
-docker compose run --rm migrate
-docker compose up -d bot worker
+# 1. 备份数据库；连接参数按实际部署调整
+pg_dump -h 127.0.0.1 -U tgmo --format=custom --file=tgmo-backup.dump tgmo
+
+# 2. 停止写入进程；未启用 Mini App 时可跳过 web
+sudo systemctl stop tgmo-web.service
+sudo systemctl stop tgmo-bot.service tgmo-worker.service
+
+# 3. 安装新二进制
+sudo install -m 0755 target/release/tgmo /usr/local/bin/tgmo
+
+# 4. 重新执行迁移（oneshot 服务处于 active 时必须 restart）
+sudo systemctl restart tgmo-migrate.service
+
+# 5. 确认迁移成功后启动服务
+sudo systemctl start tgmo-bot.service tgmo-worker.service
+sudo systemctl start tgmo-web.service  # 可选，仅启用 Mini App 时
 ```
+
+如果迁移失败，不要继续启动服务；先修复数据库连接或权限，再重新执行 `sudo systemctl restart tgmo-migrate.service`。
 
 本地 Cargo 运行时使用：
 
@@ -44,13 +59,7 @@ docker compose up -d bot worker
 cargo run -p tgmo -- migrate
 ```
 
-迁移前的备份示例：
-
-```bash
-docker compose exec -T postgres pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" > tgmo-backup.sql
-```
-
-不要把含真实 Token、频道 ID 或数据库内容的备份提交到仓库。恢复时应先停止 `bot` 和 `worker`，确认空白/目标数据库后再导入备份并再次运行迁移。
+不要把含真实 Token、频道 ID 或数据库内容的备份提交到仓库。恢复时应先停止 `bot`、`worker`（以及可选的 `web`），确认空白/目标数据库后再导入备份并再次运行迁移。
 
 ## 3. 设置频道
 
@@ -103,17 +112,22 @@ M2 增加 `tgmo prune`，按 `TGMO_RETENTION_DAYS`（默认 90 天，允许 1–
 
 不会删除用户、订阅、频道、频道绑定、商品、库存状态、补货事件或当前未完成的任务。`/delete_me` 仍会立即删除该用户的资料、私信订阅、投递及相关管理员告警，不等待保留期。
 
-手动或由外部 cron 调度：
+仓库提供 `deploy/systemd/tgmo-prune.service` 和 `tgmo-prune.timer`。启用后默认每天运行一次并带随机延迟：
 
 ```bash
-docker compose run --rm worker prune
-# 或运行中的容器
-docker compose exec worker tgmo prune
-# 本地 Cargo
+sudo systemctl enable --now tgmo-prune.timer
+sudo systemctl start tgmo-prune.service   # 立即执行一次
+sudo journalctl -u tgmo-prune.service -n 20 --no-pager
+```
+
+也可以只手动执行一次（systemd 部署），或本地使用 Cargo：
+
+```bash
+sudo systemctl start tgmo-prune.service
 cargo run -p tgmo -- prune
 ```
 
-日志会记录清理截止时间和各表删除行数。保留期设置只在下一次执行 `tgmo prune` 时生效，不是后台自动定时任务。
+日志会记录清理截止时间和各表删除行数。保留期设置只在下一次执行 `tgmo prune` 时生效；启用 `tgmo-prune.timer` 时由该 timer 每天触发，不是 `worker` 进程内的后台任务。
 
 ## 4. 管理员告警
 
@@ -202,6 +216,7 @@ cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
 
 ## 8. 运行与故障排查
 
+- **服务状态与日志：** 使用 `sudo systemctl status tgmo-bot tgmo-worker tgmo-web` 和 `sudo journalctl -u tgmo-worker -f` 查看；安装和升级步骤见 [operations-m1.md](operations-m1.md#4-用二进制和-systemd-部署)。
 - **频道绑定失败：** 确认 ID 是负数数字 Chat ID、Bot 是频道管理员且有发帖权限。
 - **频道显示“已暂停”：** 修复 Telegram 权限后执行 `/admin enable_channel <频道ID>`；取消的旧补货不会补发。
 - **收不到管理员告警：** 确认 `TGMO_ADMIN_IDS` 是正确的数字用户 ID，管理员已 `/start`、未被屏蔽且没有执行 `/delete_me`，`worker` 正在运行；查看 `/admin queue` 和 Worker 日志。

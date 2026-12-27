@@ -1,0 +1,34 @@
+[Unit]
+Description=TGMO Mini App web server
+Wants=network-online.target
+After=network-online.target postgresql.service tgmo-migrate.service
+Requires=tgmo-migrate.service
+
+[Service]
+Type=simple
+User=tgmo
+Group=tgmo
+WorkingDirectory=/var/lib/tgmo
+StateDirectory=tgmo
+StateDirectoryMode=0750
+EnvironmentFile=/etc/tgmo/tgmo.env
+ExecStart=/usr/local/bin/tgmo web
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -16,7 +16,7 @@
 - 持久化投递队列：全局限速、单聊间隔、`429 retry_after`、有限重试、不可达用户处理、租约恢复、发送前订阅复核。
 - 发送前过期判断；同一商品的较新补货会取代同一目的地尚未发送的旧补货。
 - 管理诊断：`/admin merchants`、`/admin sources`、`/admin queue`。
-- Docker Compose、镜像构建文件、环境变量样例和 CI 配置。
+- systemd 部署单元（[deploy/systemd](../deploy/systemd/)）、环境变量样例和 CI 配置。
 
 真实站点方面，已用公开的 BOIL 台湾住宅 VPS 列表页做过一次本地 live smoke test，适配器能解析出多个商品；该测试被标记为 ignored，不会让 CI 依赖真实站点。
 
@@ -34,54 +34,116 @@
 
 ## 3. 前置条件
 
-- Rust 1.85 或更新版本；本仓库使用 Rust 2024 edition。
-- PostgreSQL 16 或更新版本。
+- PostgreSQL 16 或更新版本，由主机或外部服务提供。
 - 一个从 @BotFather 获取的 Telegram Bot Token。
 - 运营者自己的 Telegram 数字用户 ID。用户名会变化，不能用于管理员鉴权。
-- 可选：Docker 与 Docker Compose v2。
+- 带 systemd 的 Linux 主机；安装部署账号需要 root/sudo 权限。
+- 构建二进制时使用 Rust 1.85 或更新版本（本仓库使用 Rust 2024 edition）；也可以在构建机生成同架构二进制后复制到目标主机。
 
-## 4. 用 Docker Compose 运行
+## 4. 用二进制和 systemd 部署
+
+当前仓库不提供容器部署。以下示例假设二进制安装到 `/usr/local/bin/tgmo`、配置位于 `/etc/tgmo/tgmo.env`、服务用户为 `tgmo`；systemd 单元位于 [deploy/systemd](../deploy/systemd/)。如果你的路径或用户名不同，需要同步修改单元文件和配置路径。
+
+### 4.1 构建与安装二进制
+
+在目标主机或同架构构建机执行（需要 Rust 1.85 或更新版本）：
 
 ```bash
-cp .env.example .env
-# 编辑 .env：至少替换 TELEGRAM_BOT_TOKEN、TGMO_ADMIN_IDS、POSTGRES_PASSWORD
-docker compose up --build -d
-docker compose logs -f migrate bot worker
+cargo build --locked --release -p tgmo
 ```
 
-Compose 包含以下服务；M1 当时只有前四个，M3 增加了可选的 `web`（见 [operations-m3.md](operations-m3.md)）：
+产物为 `target/release/tgmo`。如果构建机架构或系统库与目标主机不同，应使用兼容的构建环境；不要在不匹配的 glibc 版本上直接复制可执行文件。
 
-- `postgres`：PostgreSQL 16，数据存放在命名卷 `tgmo-postgres`，端口只绑定到 `127.0.0.1`。
-- `migrate`：同一应用镜像执行 `tgmo migrate`。
-- `bot`：等待迁移成功后运行 Bot。
-- `worker`：等待迁移成功后运行共享监控和通知发送。
-- `web`：等待迁移成功后运行可选的 Mini App 用户端，仅在本机回环地址发布端口，生产环境需 HTTPS 反向代理。
+### 4.2 准备 PostgreSQL
 
-`.env.example` 中的 `DATABASE_URL` 使用 `127.0.0.1`，便于本机直接运行 Cargo；Compose 服务内的应用环境会改用 `postgres` 服务名，不需要手改这两个位置。
+PostgreSQL 不由 tgmo 安装或管理，可以使用本机服务或外部数据库。下面只是示例，请按发行版、认证方式和实际账号调整：
 
-`bot` 和 `worker` 使用同一个 Bot Token。只有 `bot` 进程接收 Telegram 更新，`worker` 只负责发送，不调用 `getUpdates`。不要额外启动第二个 Bot 轮询进程。
+```bash
+sudo systemctl enable --now postgresql
+sudo -u postgres createuser --pwprompt tgmo
+sudo -u postgres createdb --owner=tgmo tgmo
+```
+
+把连接串写入 `DATABASE_URL`，例如：
+
+```text
+DATABASE_URL=postgres://tgmo:change-me-please@127.0.0.1:5432/tgmo
+```
+
+数据库账号需要能连接目标库并执行迁移；不需要数据库超级用户。
+
+### 4.3 安装服务用户和配置
+
+```bash
+sudo useradd --system --user-group --home-dir /var/lib/tgmo \
+  --shell /usr/sbin/nologin tgmo
+sudo install -m 0755 target/release/tgmo /usr/local/bin/tgmo
+sudo install -d -m 0750 /etc/tgmo
+sudo install -m 0600 .env.example /etc/tgmo/tgmo.env
+sudoedit /etc/tgmo/tgmo.env
+```
+
+至少替换 `TELEGRAM_BOT_TOKEN`、`TGMO_ADMIN_IDS` 和 `DATABASE_URL`。`/etc/tgmo/tgmo.env` 由 systemd 以 root 读取后注入进程，建议保持 `root:root` 和 `0600`；不要把它放进仓库或允许普通用户读取。`EnvironmentFile` 只接受 `KEY=value` 赋值，不要写 `export`，也不要依赖 shell 的变量展开或命令替换。
+
+`/var/lib/tgmo` 由单元里的 `StateDirectory=tgmo` 自动创建并归 `tgmo` 所有，不需要手工存放配置。
+
+### 4.4 安装并启动 systemd 单元
+
+```bash
+sudo install -m 0644 deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable tgmo-migrate.service
+sudo systemctl start tgmo-migrate.service
+sudo systemctl enable --now tgmo-bot.service tgmo-worker.service
+```
+
+`tgmo-migrate.service` 是 oneshot 服务，成功后保持 active；`bot`、`worker` 和可选的 `web` 通过 `Requires=` 依赖它，不会在每次启动时重复执行迁移。首次启动或升级后如果迁移失败，先修复数据库连接/权限并重新执行迁移，再启动其他服务。
+
+检查状态和日志：
+
+```bash
+sudo systemctl status tgmo-migrate.service tgmo-bot.service tgmo-worker.service
+sudo journalctl -u tgmo-bot.service -n 50 --no-pager
+sudo journalctl -u tgmo-worker.service -f
+```
+
+可选检查单元语法（实际启用前仍建议在目标主机执行）：
+
+```bash
+sudo systemd-analyze verify /etc/systemd/system/tgmo-*.service \
+  /etc/systemd/system/tgmo-prune.timer
+```
+
+M1 只需要一个 `tgmo-bot` 和一个 `tgmo-worker`。不要在 systemd 之外再通过 Cargo 或手工命令启动同 Token 的第二个 `bot`/`worker`。
+
+单元按 `network-online.target`、可选的本地 `postgresql.service`、`tgmo-migrate.service` 的顺序启动；`After=postgresql.service` 在数据库不在本机时只是无效的顺序约束，不会要求安装 PostgreSQL 单元。Bot、Worker 和 Web 异常退出会自动重启。
+
+`tgmo-web.service`（Mini App）和 `tgmo-prune.timer`（定期清理）也已随单元文件安装，但上面的命令不会启用它们；使用方式分别见 [operations-m3.md](operations-m3.md) 和 [operations-m2.md](operations-m2.md#31-数据保留与定期清理)。单元启用了只读系统文件、私有临时目录等基本隔离；如某个组件需要额外可写路径，应通过 systemd drop-in 调整，而不是取消用户隔离。
+
+仓库的自动化测试只覆盖 Rust 逻辑，不会安装或启动这些 systemd 单元；首次部署应在目标 Linux 主机上执行本节的状态、日志和可选 `systemd-analyze verify` 检查。
 
 ## 5. 用 Cargo 本地运行
 
-先启动 PostgreSQL。可以直接使用 Compose 的数据库服务：
+本地开发可以直接运行二进制；systemd 部署不需要项目目录。先准备可连接的 PostgreSQL 并创建数据库/角色，然后复制环境变量模板：
 
 ```bash
 cp .env.example .env
-# 编辑 Token、管理员 ID 和密码
-docker compose up -d postgres
+# 编辑 .env：至少替换 TELEGRAM_BOT_TOKEN、TGMO_ADMIN_IDS 和 DATABASE_URL
+cargo run -p tgmo -- migrate
 ```
 
-然后在不同的终端执行：
+然后分别启动（建议使用不同终端）：
 
 ```bash
-cargo run -p tgmo -- migrate
 cargo run -p tgmo -- bot
 cargo run -p tgmo -- worker
+# 可选 Mini App
+cargo run -p tgmo -- web
 ```
 
-应用会用 `dotenvy` 读取项目根目录的 `.env`。`migrate`、`bot` 和 `worker` 都需要可连接的 PostgreSQL；`bot` 与 `worker` 还需要 `TELEGRAM_BOT_TOKEN`。
+应用会用 `dotenvy` 读取项目根目录的 `.env`。`migrate`、`bot`、`worker` 和 `web` 都需要可连接的 PostgreSQL；`bot`、`worker` 和 `web` 需要 `TELEGRAM_BOT_TOKEN`。
 
-如果 PostgreSQL 不在本机，修改 `.env` 的 `DATABASE_URL`。数据库用户需要能执行初始迁移；应用运行账号不需要数据库超级用户权限。
+如果 PostgreSQL 不在本机，修改 `.env` 的 `DATABASE_URL`。数据库用户需要能执行初始迁移；应用运行账号不需要数据库超级用户权限。systemd 部署使用 `/etc/tgmo/tgmo.env`，不要把生产环境的 env 文件复制到仓库；也不要同时运行 systemd 服务和另一个 Cargo 启动的 `bot`/`worker` 实例。
 
 ## 6. 首次使用
 
@@ -107,10 +169,12 @@ cargo run -p tgmo -- worker
 
 ## 7. 关键环境变量
 
+systemd 从 `/etc/tgmo/tgmo.env` 读取这些变量；本地 Cargo 从项目根目录的 `.env` 读取。
+
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `DATABASE_URL` | 无，必填 | PostgreSQL 连接串 |
-| `TELEGRAM_BOT_TOKEN` | 无，`bot`/`worker` 必填 | 不写入仓库；生产环境用密钥注入 |
+| `TELEGRAM_BOT_TOKEN` | 无，`bot`/`worker`/`web` 必填 | 不写入仓库；生产环境用权限受限的 env 文件注入 |
 | `TGMO_ADMIN_IDS` | 空 | 逗号分隔的数字 Telegram 用户 ID；空表示没有管理员，不会被猜测为“所有人都是管理员” |
 | `TGMO_FETCH_TIMEOUT_SECONDS` | 25 | 单次 HTTP 请求超时 |
 | `TGMO_MAX_RESPONSE_BYTES` | 2097152 | 响应体上限 |
@@ -175,8 +239,8 @@ cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
 - 管理员身份来自启动配置中的数字用户 ID；按钮可见性不是权限边界。
 - 添加数据源时拒绝回环、私有、链路本地、保留地址、URL 凭据和非 HTTP(S) 协议；重定向的每一跳和连接到的对端地址会再次检查。
 - 商家文本在进入 HTML 通知前转义，只有 HTTP(S) 商品链接会渲染为锚点。
-- 不要把 `.env`、Bot Token、数据库密码、Cookie 或真实用户数据提交到仓库或日志。生产环境应限制 `.env` 权限，并通过部署平台密钥机制注入 Token。
-- 备份至少覆盖 PostgreSQL 数据卷；M1 没有内置备份命令。恢复前先停止写入进程，并验证迁移版本。
+- 不要把 `.env`、`/etc/tgmo/tgmo.env`、Bot Token、数据库密码、Cookie 或真实用户数据提交到仓库或日志。生产环境使用权限受限的 `/etc/tgmo/tgmo.env`，由 systemd `EnvironmentFile` 注入。
+- 备份 PostgreSQL 数据库（例如 `pg_dump`）并保护 env 文件；M1 没有内置备份命令。恢复前先停止写入进程，并验证迁移版本。
 
 ## 11. 适配器范围
 

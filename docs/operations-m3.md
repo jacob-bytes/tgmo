@@ -2,11 +2,12 @@
 
 > 状态：M3 首个切片已实现，2026-12-27 通过自动化测试和本地 HTTP/浏览器流程验证。尚未使用真实 Telegram 客户端和真实 Bot Token 做端到端验证；许可证也尚未确定。
 >
-> M1 的基础安装见 [operations-m1.md](operations-m1.md)，M2 的频道和管理员告警见 [operations-m2.md](operations-m2.md)。本文覆盖可选的 Telegram Mini App 用户端。
+> M1 的二进制 + systemd 基础安装见 [operations-m1.md](operations-m1.md)，M2 的频道和管理员告警见 [operations-m2.md](operations-m2.md)。本文覆盖可选的 Telegram Mini App 用户端。
 
 ## 1. 本次范围
 
 - 新增可选子命令 `tgmo web`，使用 axum 提供 Mini App 页面和 JSON API。
+- `deploy/systemd/tgmo-web.service` 提供可选的 systemd 服务；生产环境通过 HTTPS 反向代理访问。
 - 提供 `/healthz` 进程存活检查和 `/readyz` PostgreSQL 就绪检查；两者都不代表商家数据源健康。
 - 每个 API 请求验证 Telegram `initData` 的 HMAC 签名与 `auth_date` 时效；不信任 URL 查询参数或客户端提交的用户 ID。
 - 已注册用户可浏览已启用的商家、品类和商品，查看当前确认库存状态、库存数量（若有）、最近确认时间和数据源健康。
@@ -26,40 +27,31 @@ M3 不新增数据库迁移或表。Mini App 复用 M2 的 `subscriptions`、目
 
 ## 3. 配置与运行
 
-### 3.1 Docker Compose
+### 3.1 systemd
 
-Compose 增加了 `web` 服务，等待 `migrate` 成功后启动：
-
-```yaml
-web:
-  command: ["web"]
-  environment:
-    TGMO_WEB_BIND: "0.0.0.0:8080"
-  ports:
-    - "127.0.0.1:${TGMO_WEB_PORT:-8080}:8080"
-```
-
-容器内监听 `0.0.0.0:8080`，宿主机端口只绑定 `127.0.0.1`。这避免把明文 HTTP 端口暴露到公网；对外由反向代理提供 HTTPS。
+通用安装步骤（构建二进制、创建用户、安装 `/etc/tgmo/tgmo.env` 和 `deploy/systemd` 单元）见 [M1 运行说明](operations-m1.md#4-用二进制和-systemd-部署)。`web` 是可选的 systemd 服务：
 
 ```bash
-cp .env.example .env
-# 编辑 .env：至少替换 TELEGRAM_BOT_TOKEN 和数据库密码
-docker compose up -d --build
-docker compose logs -f web
+sudo systemctl enable --now tgmo-web.service
+sudo systemctl status tgmo-web.service
+sudo journalctl -u tgmo-web.service -f
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-如果只使用其他进程，可以不启动 `web`：
+`tgmo-web.service` 从 `/etc/tgmo/tgmo.env` 读取配置；默认 `TGMO_WEB_BIND=127.0.0.1:8080`，只监听本机回环地址。它依赖已成功执行的 `tgmo-migrate.service`，异常退出会由 systemd 重启。
+
+不需要 Mini App 时不要启用该服务；已经启用时：
 
 ```bash
-docker compose up -d bot worker
-docker compose stop web
+sudo systemctl disable --now tgmo-web.service
 ```
 
-注意 `docker compose up -d bot worker` 会启动依赖的 `postgres` 和 `migrate`，但不会启动 `web`。不要同时运行两个 `bot` 轮询实例或两个 `worker`。
+`web`、`bot` 和 `worker` 是独立子命令，各自由单独的 systemd 服务管理。不要在 systemd 之外再启动第二个 `bot` 或 `worker`。
 
 ### 3.2 Cargo 本地运行
+
+下面的方式只用于本地开发或调试，不是 systemd 生产部署。
 
 ```bash
 cp .env.example .env
@@ -75,17 +67,16 @@ cargo run -p tgmo -- web
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | 无 | `web` 进程必填，用于验证 `initData`。必须与 `bot` 相同；为空时 `web` 拒绝启动。更换 Token 后需重启所有使用它的进程。 |
-| `TGMO_WEB_BIND` | `127.0.0.1:8080` | `web` 进程监听地址；不能为空。Compose 会覆盖为容器内 `0.0.0.0:8080`。 |
+| `TGMO_WEB_BIND` | `127.0.0.1:8080` | `web` 进程监听地址；不能为空。默认只监听回环地址。 |
 | `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS` | `86400` | `initData` 最大有效年龄，允许 60–604800 秒。超出范围时 `web` 拒绝启动。 |
-| `TGMO_WEB_PORT` | `8080` | 仅 Compose 使用的宿主机发布端口；进程本身不读取该变量。 |
 | `TGMO_ADMIN_IDS` | 空 | `web` 不要求配置；只影响 `/api/me` 的 `is_admin` 标志，当前没有管理员 Web 功能。 |
-| `DATABASE_URL` | 无 | PostgreSQL 连接串；Compose 自动指向 `postgres` 服务。 |
+| `DATABASE_URL` | 无 | PostgreSQL 连接串；systemd 和本地 Cargo 都使用该变量。 |
 
-这仍然不替代 M1/M2 的抓取、通知和频道相关配置。
+systemd 从 `/etc/tgmo/tgmo.env` 读取这些变量，本地 Cargo 从项目根目录的 `.env` 读取。这仍然不替代 M1/M2 的抓取、通知和频道相关配置。
 
 ## 4. HTTPS 反向代理
 
-公开 Mini App 前，必须让 HTTPS 域名通过反向代理指向 `127.0.0.1:8080`（或容器网络中的 `web:8080`），并使用受 Telegram 客户端信任的证书。不要直接把 8080 端口暴露到公网。
+公开 Mini App 前，必须让 HTTPS 域名通过反向代理指向 `127.0.0.1:8080`，并使用受 Telegram 客户端信任的证书。推荐反向代理与 `tgmo-web` 运行在同一台主机；不要直接把 8080 端口暴露到公网。
 
 ### 4.1 Caddy
 
@@ -118,7 +109,7 @@ server {
 }
 ```
 
-证书路径、域名和 TLS 参数需要按实际环境替换；HTTP 端口应重定向到 HTTPS。若反向代理和 TGMO 都在 Compose 中，`proxy_pass` 应改为 `http://web:8080`，并放在同一 Docker 网络。
+证书路径、域名和 TLS 参数需要按实际环境替换；HTTP 端口应重定向到 HTTPS。若反向代理运行在另一台主机，应让 `TGMO_WEB_BIND` 只绑定受防火墙保护的私网地址，并确保代理到 `web` 的明文 HTTP 链路处于可信网络或额外加密之下。
 
 `X-Telegram-Init-Data` 是持有者凭据。不要配置反向代理把该请求头写入访问日志或错误日志；如果怀疑泄露，应通过 BotFather 重置 Bot Token 并重启 Bot、Worker 和 Web。API 响应带 `Cache-Control: no-store`，反向代理也不应缓存 `/api/`。
 
@@ -215,14 +206,14 @@ cargo test --workspace --all-targets
 未验证的部分：
 
 - 没有真实 Telegram 客户端、BotFather 和真实 Bot Token 的端到端测试；原生弹出确认框、Telegram 返回按钮的真实行为、真实 `initData` 注入和菜单按钮仍需人工确认。
-- 当前实现环境没有 Docker CLI，`web` 的 Compose 服务只做了 YAML 解析，没有实际执行 `docker compose up`。
+- 仓库没有在真实 Linux/systemd 主机上自动安装并启动 systemd 单元的测试；需要按 [M1 运行说明](operations-m1.md#4-用二进制和-systemd-部署) 在目标主机验证 `systemd-analyze verify`、服务状态和日志。
 - 真实 HTTPS 反向代理和证书签发没有在仓库自动化测试中覆盖，需要部署时验证。
 
 ## 10. 故障排查
 
 - **所有 API 都返回 401：** 从 Telegram 重新打开 Mini App；检查 `tgmo web` 与 Bot 是否使用同一个 `TELEGRAM_BOT_TOKEN`，确认没有在 BotFather 更换 Token 后忘记重启 `web`；确认反向代理没有剥离 `X-Telegram-Init-Data`；检查系统时钟和 `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS`。
 - **看到“先在 Bot 里发送 /start”：** 该 Telegram 用户尚未注册。先在 Bot 私聊发送 `/start`，再点重试或重新打开。
-- **页面打不开或一直加载：** 本地先访问 `http://127.0.0.1:8080/healthz` 和 `/readyz`；确认 Compose 中 `web` 已启动、数据库可用、端口映射和反向代理转发一致。HTTPS 证书必须受 Telegram 客户端信任。
+- **页面打不开或一直加载：** 本地先访问 `http://127.0.0.1:8080/healthz` 和 `/readyz`；确认 `systemctl status tgmo-web.service` 正常、数据库可用、`/etc/tgmo/tgmo.env` 中 `TGMO_WEB_BIND` 与反向代理转发一致。查看 `journalctl -u tgmo-web.service -f`。HTTPS 证书必须受 Telegram 客户端信任。
 - **Telegram 拒绝 Mini App URL：** 确认 URL 使用 HTTPS、可从手机网络访问，并与 BotFather 中填写的一致；确认菜单按钮 URL 已保存。
 - **目录为空：** 商家或数据源未启用，或商品未建立可见关联；Mini App 只读取数据库。检查管理员 Bot 的 `/admin merchants` 和 `/admin sources`，并确认 Worker 正在运行。
 - **状态时间看起来过期：** 页面会在数据源异常时保留并标注上次确认状态；检查 Worker 和 `/admin sources`。页面本身不会自动刷新。
@@ -232,7 +223,7 @@ cargo test --workspace --all-targets
 ## 11. 已知限制
 
 - 真实 Telegram 端到端和真实频道/菜单验证未完成；自动化以合成 Token、测试签名和模拟 Telegram 身份为主。
-- 当前环境没有实际运行 Docker Compose；只验证了 YAML 结构。
+- 仓库当前不提供容器部署；systemd 单元需要 Linux/systemd 主机，首次安装前应验证。
 - 没有 Web 管理后台、管理员 Web 操作、高级筛选、价格/计费周期/地区展示、分页、自动刷新或多语言。
 - `/healthz` 只表示进程可响应；依赖可用性看 `/readyz`，但它也只检查数据库连通性，不代表商家数据源可解析。
 - Web API 没有独立的用户限流；依赖 Telegram `initData` 校验和合理部署，建议在反向代理层配置请求速率限制。Bot 命令的节流不会自动限制 Mini App 请求。

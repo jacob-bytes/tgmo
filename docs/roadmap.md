@@ -20,7 +20,7 @@
 
 范围：
 
-- 建立 Rust Cargo workspace 与 `bot`、`worker` 子命令；提供 Docker Compose 和 PostgreSQL 迁移。
+- 建立 Rust Cargo workspace 与 `bot`、`worker` 子命令；提供 systemd 单元和 PostgreSQL 迁移。
 - 实现商家、数据源、商品、状态、订阅、事件、投递的最小表结构，以及对应的数据库约束。
 - 实现一个受支持的 WHMCS 类适配器，使用固定脱敏页面样例测试；用本地 HTTP 模拟服务做集成测试，不依赖真实商家在线。
 - 调度器按到期时间抓取，具备抖动、单飞、退避和每域名限速。
@@ -56,7 +56,7 @@ M2 退出条件：
 - [MVP 验收条件](requirements.md#6-mvp-验收条件)全部满足。
 - 管理员和普通用户的操作路径都有自动化测试或明确记录的端到端验证。
 - 至少一个适配器完成固定样例和失败路径测试；未支持站点会被明确拒绝。
-- 默认 Compose 部署不包含真实密钥，不依赖 Redis，只运行单 Bot 轮询和单 Notifier。
+- 默认 systemd 部署不包含真实密钥，不依赖 Redis，只运行单 Bot 轮询和单 Notifier。
 - 没有绕过访问控制、自动购买或多 Token 规避限速的代码。
 
 M2 是 MVP 发布点。此前的版本必须标明是开发构建，不能暗示具备频道发布能力。
