@@ -41,6 +41,7 @@ fn map_request_error(error: RequestError) -> SendError {
             | ApiError::BotKicked
             | ApiError::BotKickedFromSupergroup
             | ApiError::BotKickedFromChannel
+            | ApiError::NotEnoughRightsToPostMessages
             | ApiError::GroupDeactivated => SendError::Blocked(api_error.to_string()),
             ApiError::InvalidToken
             | ApiError::MessageIsTooLong

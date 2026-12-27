@@ -1,4 +1,9 @@
-use std::{error::Error, sync::Arc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use teloxide::{
@@ -12,6 +17,8 @@ use tgmo_core::{
     domain::SubscriptionTarget,
     store::{OfferOption, SubscriptionItem},
 };
+
+use crate::verifier::TeloxideChannelVerifier;
 
 type HandlerResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -31,6 +38,7 @@ TGMO 库存监控
 说明：
 只有明确确认的“缺货 → 有货”变化才会触发通知；首次发现只建立基线。
 监控只反映轮询时页面信息，不保证下单时仍有货。
+频道通知由管理员维护；加入或退出频道由你在 Telegram 中操作，Bot 不读取频道成员名单。
 本 Bot 只在私聊中处理命令。";
 
 const ADMIN_HELP: &str = "\
@@ -41,14 +49,51 @@ const ADMIN_HELP: &str = "\
 /admin merchants
 /admin sources
 /admin queue
+/admin bind_channel <频道数字ID> <merchant|category|offer> <目标ID>
+/admin unbind <绑定ID>
+/admin channels
+/admin enable_channel <频道数字ID>
 
 示例：
 /admin add_whmcs example https://cloud.example/store Example Cloud
-只允许添加已受支持的 whmcs 适配器；非公开目标会被拒绝。";
+/admin bind_channel -1001234567890 merchant 1
+只允许添加已受支持的 whmcs 适配器；非公开目标会被拒绝。
+绑定频道前，必须先把 Bot 设为该频道的管理员并授予发帖权限。";
 
-#[derive(Clone)]
 struct AppState {
     accounts: AccountsService,
+    message_gate: UpdateRateGate,
+    callback_gate: UpdateRateGate,
+}
+
+struct UpdateRateGate {
+    minimum_interval: Duration,
+    last_seen: Mutex<HashMap<i64, Instant>>,
+}
+
+impl UpdateRateGate {
+    fn new(minimum_interval: Duration) -> Self {
+        Self {
+            minimum_interval,
+            last_seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, user_id: i64) -> bool {
+        let now = Instant::now();
+        let mut last_seen = self.last_seen.lock().expect("update rate gate poisoned");
+        if last_seen
+            .get(&user_id)
+            .is_some_and(|last| now.duration_since(*last) < self.minimum_interval)
+        {
+            return false;
+        }
+        last_seen.insert(user_id, now);
+        if last_seen.len() > 5_000 {
+            last_seen.retain(|_, last| now.duration_since(*last) < Duration::from_secs(600));
+        }
+        true
+    }
 }
 
 pub async fn run(accounts: AccountsService) -> anyhow::Result<()> {
@@ -61,8 +106,14 @@ pub async fn run(accounts: AccountsService) -> anyhow::Result<()> {
     let bot = Bot::new(token);
     let me = bot.get_me().await?;
     tracing::info!(bot_username = ?me.username, "starting Telegram Bot");
+    let accounts =
+        accounts.with_channel_verifier(Arc::new(TeloxideChannelVerifier::new(bot.clone(), me.id)));
 
-    let state = Arc::new(AppState { accounts });
+    let state = Arc::new(AppState {
+        accounts,
+        message_gate: UpdateRateGate::new(Duration::from_millis(500)),
+        callback_gate: UpdateRateGate::new(Duration::from_millis(250)),
+    });
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
         .branch(Update::filter_callback_query().endpoint(handle_callback));
@@ -88,6 +139,9 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Handler
     };
     let user_id = i64::try_from(from.id.0)?;
     let chat_id = msg.chat.id;
+    if !state.message_gate.allow(user_id) {
+        return Ok(());
+    }
 
     let Some((command, args)) = parse_command(text) else {
         send_plain(&bot, chat_id, "发送 /browse 浏览商家，或 /help 查看命令。").await?;
@@ -356,6 +410,105 @@ async fn handle_admin(
                 send_plain(bot, chat_id, service_error_text(error)).await?;
             }
         },
+        "channels" => match state.accounts.admin_list_channels(actor_user_id).await {
+            Ok(bindings) => {
+                send_plain(bot, chat_id, format_channel_bindings(&bindings)).await?;
+            }
+            Err(error) => {
+                send_plain(bot, chat_id, service_error_text(error)).await?;
+            }
+        },
+        "bind_channel" => {
+            let Some(channel_id) = parts.next().and_then(parse_channel_id) else {
+                send_admin_usage(bot, chat_id, "bind_channel").await?;
+                return Ok(());
+            };
+            let Some(target_kind) = parts.next() else {
+                send_admin_usage(bot, chat_id, "bind_channel").await?;
+                return Ok(());
+            };
+            let Some(target_id) = parts.next().and_then(parse_positive_id) else {
+                send_admin_usage(bot, chat_id, "bind_channel").await?;
+                return Ok(());
+            };
+            let Some(target) = target_from_kind(target_kind, target_id) else {
+                send_admin_usage(bot, chat_id, "bind_channel").await?;
+                return Ok(());
+            };
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, "bind_channel").await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_bind_channel(actor_user_id, channel_id, target, Utc::now())
+                .await
+            {
+                Ok(binding_id) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!(
+                            "已绑定频道 {channel_id} → {}（绑定 #{binding_id}）。Bot 发帖权限已验证。",
+                            target_label(target)
+                        ),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
+        "unbind" => {
+            let Some(binding_id) = parts.next().and_then(parse_positive_id) else {
+                send_admin_usage(bot, chat_id, "unbind").await?;
+                return Ok(());
+            };
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, "unbind").await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_unbind_channel(actor_user_id, binding_id, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    send_plain(bot, chat_id, format!("已解除频道绑定 #{binding_id}。")).await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
+        "enable_channel" => {
+            let Some(channel_id) = parts.next().and_then(parse_channel_id) else {
+                send_admin_usage(bot, chat_id, "enable_channel").await?;
+                return Ok(());
+            };
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, "enable_channel").await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_enable_channel(actor_user_id, channel_id, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!("已重新启用频道 {channel_id}；Bot 发帖权限验证通过。"),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
         "queue" => match state.accounts.admin_queue_stats(actor_user_id).await {
             Ok(stats) => {
                 let oldest = stats
@@ -366,8 +519,15 @@ async fn handle_admin(
                     bot,
                     chat_id,
                     format!(
-                        "投递队列\n待发送：{}\n发送中：{}\n死信：{}\n已取消：{}\n最早待发送时间：{}",
-                        stats.pending, stats.sending, stats.dead, stats.canceled, oldest
+                        "投递队列\n待发送：{}\n发送中：{}\n死信：{}\n已取消：{}\n管理员告警待发送：{}\n管理员告警发送中：{}\n管理员告警死信：{}\n最早待发送时间：{}",
+                        stats.pending,
+                        stats.sending,
+                        stats.dead,
+                        stats.canceled,
+                        stats.admin_alerts_pending,
+                        stats.admin_alerts_sending,
+                        stats.admin_alerts_dead,
+                        oldest
                     ),
                 )
                 .await?;
@@ -388,6 +548,11 @@ async fn send_admin_usage(bot: &Bot, chat_id: ChatId, subcommand: &str) -> Handl
         "add_whmcs" => "用法：/admin add_whmcs <slug> <url> <显示名称...>",
         "enable" => "用法：/admin enable <slug>",
         "disable" => "用法：/admin disable <slug>",
+        "bind_channel" => {
+            "用法：/admin bind_channel <频道数字ID> <merchant|category|offer> <目标ID>"
+        }
+        "unbind" => "用法：/admin unbind <绑定ID>",
+        "enable_channel" => "用法：/admin enable_channel <频道数字ID>",
         _ => "参数不完整。",
     };
     send_plain(bot, chat_id, text).await?;
@@ -405,6 +570,10 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: Arc<AppState>) -
     }
     let chat_id = message.chat.id;
     let user_id = i64::try_from(query.from.id.0)?;
+    if !state.callback_gate.allow(user_id) {
+        let _ = bot.answer_callback_query(query.id.clone()).await;
+        return Ok(());
+    }
     let registered = state
         .accounts
         .store()
@@ -819,6 +988,33 @@ fn format_source_health(sources: &[tgmo_core::store::SourceSummary]) -> String {
     text
 }
 
+fn format_channel_bindings(bindings: &[tgmo_core::store::ChannelBindingSummary]) -> String {
+    if bindings.is_empty() {
+        return "还没有频道绑定。先手动创建频道、把 Bot 设为有发帖权限的管理员，再用 /admin bind_channel 绑定。".to_owned();
+    }
+    let mut text = String::from("频道绑定：\n");
+    for binding in bindings.iter().take(20) {
+        text.push_str(&format!(
+            "#{} 频道 {}({}) | {} | {} → {}\n",
+            binding.binding_id,
+            binding.channel_chat_id,
+            if binding.channel_enabled && binding.permission_ok {
+                "可发帖"
+            } else {
+                "已暂停，需检查 Bot 权限后 /admin enable_channel"
+            },
+            clip(&binding.title, 40),
+            binding.target_kind,
+            clip(&binding.target_title, 60)
+        ));
+    }
+    if bindings.len() > 20 {
+        text.push_str("（仅显示前 20 条频道绑定）\n");
+    }
+    text.push_str("使用 /admin unbind <绑定ID> 解除单个绑定。");
+    text
+}
+
 fn format_time(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%d %H:%M UTC").to_string()
 }
@@ -867,6 +1063,10 @@ fn parse_single_id(args: &str) -> Option<i64> {
 
 fn parse_positive_id(raw: &str) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+fn parse_channel_id(raw: &str) -> Option<i64> {
+    raw.parse::<i64>().ok().filter(|id| *id < 0)
 }
 
 fn parse_target_args(args: &str) -> Option<SubscriptionTarget> {
@@ -991,5 +1191,20 @@ mod tests {
         );
         assert_eq!(parse_callback_action("sub:merchant:-1"), None);
         assert_eq!(parse_callback_action("admin:nuke"), None);
+    }
+
+    #[test]
+    fn channel_ids_must_be_negative_numeric_ids() {
+        assert_eq!(parse_channel_id("-1001234567890"), Some(-1_001_234_567_890));
+        assert_eq!(parse_channel_id("1001234567890"), None);
+        assert_eq!(parse_channel_id("@public_channel"), None);
+    }
+
+    #[test]
+    fn update_rate_gate_limits_each_user_independently() {
+        let gate = UpdateRateGate::new(Duration::from_secs(60));
+        assert!(gate.allow(1001));
+        assert!(!gate.allow(1001));
+        assert!(gate.allow(1002));
     }
 }

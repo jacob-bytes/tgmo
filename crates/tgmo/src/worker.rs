@@ -7,7 +7,7 @@ use tgmo_core::{
     config::Config,
     http::HttpFetcher,
     monitor::{Monitor, ProcessOutcome},
-    notify::{DeliveryOutcome, DeliveryWorker},
+    notify::{AlertOutcome, DeliveryOutcome, DeliveryWorker},
     store::Store,
 };
 use tokio::time::sleep;
@@ -23,6 +23,7 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
     if token.trim().is_empty() {
         return Err(anyhow::anyhow!("TELEGRAM_BOT_TOKEN must not be empty"));
     }
+    let admin_user_ids: Vec<i64> = config.admin_user_ids.iter().copied().collect();
 
     let fetcher = Arc::new(HttpFetcher::new(config.fetch.clone())?);
     let monitor = Monitor::new(
@@ -30,9 +31,10 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
         fetcher,
         AdapterRegistry::builtin(),
         config.worker.clone(),
+        admin_user_ids.clone(),
     );
     let sender = Arc::new(TeloxideSender::new(Bot::new(token)));
-    let mut notifier = DeliveryWorker::new(store, sender, config.notifier.clone());
+    let mut notifier = DeliveryWorker::new(store, sender, config.notifier.clone(), admin_user_ids);
 
     let monitor_idle = Duration::from_millis(config.worker.idle_poll_ms.max(1));
     let notifier_idle = Duration::from_millis(config.notifier.idle_poll_ms.max(1));
@@ -67,6 +69,30 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
         } => {}
         _ = async move {
             loop {
+                match notifier.process_admin_alert(Utc::now()).await {
+                    Ok(AlertOutcome::Idle) => {}
+                    Ok(AlertOutcome::Sent { alert_id, message_id }) => {
+                        info!(alert_id, message_id, "admin alert sent");
+                        continue;
+                    }
+                    Ok(AlertOutcome::RetryScheduled {
+                        alert_id,
+                        error_kind,
+                        next_attempt_at,
+                    }) => {
+                        info!(alert_id, error_kind, %next_attempt_at, "admin alert retry scheduled");
+                        continue;
+                    }
+                    Ok(AlertOutcome::Dead { alert_id, error_kind }) => {
+                        error!(alert_id, error_kind, "admin alert dead");
+                        continue;
+                    }
+                    Err(error) => {
+                        error!(error = %error, "admin alert iteration failed");
+                        sleep(notifier_idle).await;
+                        continue;
+                    }
+                }
                 match notifier.process_one(Utc::now()).await {
                     Ok(DeliveryOutcome::Idle) => sleep(notifier_idle).await,
                     Ok(DeliveryOutcome::Sent { delivery_id, message_id }) => {

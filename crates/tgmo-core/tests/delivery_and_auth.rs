@@ -1,6 +1,10 @@
 use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -9,11 +13,12 @@ use sqlx::PgPool;
 use tgmo_core::{
     accounts::{AccountsService, ServiceError},
     adapters::AdapterRegistry,
+    channels::{ChannelVerificationError, ChannelVerifier, VerifiedChannel},
     config::Config,
     domain::SubscriptionTarget,
     http::{FetchError, FetchedPage, PageFetcher},
     monitor::Monitor,
-    notify::{DeliveryOutcome, DeliveryWorker, MessageSender, SendError},
+    notify::{AlertOutcome, DeliveryOutcome, DeliveryWorker, MessageSender, SendError},
     store::Store,
 };
 use url::Url;
@@ -67,6 +72,46 @@ impl FakeSender {
 
     fn call_count(&self) -> usize {
         self.calls.lock().unwrap().len()
+    }
+}
+
+#[derive(Clone)]
+enum FakeChannelReply {
+    Ok(String),
+    NotChannel,
+    MissingRights,
+}
+
+struct FakeVerifier {
+    replies: Mutex<HashMap<i64, FakeChannelReply>>,
+    calls: Mutex<Vec<i64>>,
+}
+
+impl FakeVerifier {
+    fn new(replies: &[(i64, FakeChannelReply)]) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.iter().cloned().collect()),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn set(&self, chat_id: i64, reply: FakeChannelReply) {
+        self.replies.lock().unwrap().insert(chat_id, reply);
+    }
+}
+
+#[async_trait]
+impl ChannelVerifier for FakeVerifier {
+    async fn verify(&self, chat_id: i64) -> Result<VerifiedChannel, ChannelVerificationError> {
+        self.calls.lock().unwrap().push(chat_id);
+        match self.replies.lock().unwrap().get(&chat_id).cloned() {
+            Some(FakeChannelReply::Ok(title)) => Ok(VerifiedChannel { chat_id, title }),
+            Some(FakeChannelReply::NotChannel) => Err(ChannelVerificationError::NotChannel),
+            Some(FakeChannelReply::MissingRights) => {
+                Err(ChannelVerificationError::MissingPostRights)
+            }
+            None => Err(ChannelVerificationError::NotFound),
+        }
     }
 }
 
@@ -155,6 +200,7 @@ fn monitor(store: &Store, config: &Config, fetcher: Arc<FakeFetcher>) -> Monitor
         fetcher,
         AdapterRegistry::builtin(),
         config.worker.clone(),
+        vec![ADMIN_ID],
     )
 }
 
@@ -209,8 +255,17 @@ async fn rate_limit_is_respected_without_duplicate_logical_delivery(pool: PgPool
     let config = base_config();
     let store = Store::new(pool.clone());
     let t1 = restock_ready(&pool, &config, &[1001]).await;
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t1)
+        .await
+        .unwrap();
     let sender = FakeSender::new(vec![Err(SendError::RetryAfter { seconds: 2 }), Ok(7001)]);
-    let mut worker = DeliveryWorker::new(store.clone(), sender.clone(), config.notifier.clone());
+    let mut worker = DeliveryWorker::new(
+        store.clone(),
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
     let first = t1 + Duration::seconds(1);
 
     let outcome = worker.process_one(first).await.unwrap();
@@ -298,7 +353,7 @@ async fn expired_sending_lease_is_recovered(pool: PgPool) {
         .unwrap();
 
     let sender = FakeSender::new(vec![Ok(7002)]);
-    let mut worker = DeliveryWorker::new(store, sender, config.notifier.clone());
+    let mut worker = DeliveryWorker::new(store, sender, config.notifier.clone(), vec![ADMIN_ID]);
     let outcome = worker.process_one(t1 + Duration::seconds(1)).await.unwrap();
     assert_eq!(
         outcome,
@@ -323,7 +378,12 @@ async fn canceled_subscription_is_rechecked_before_send(pool: PgPool) {
         .unwrap();
 
     let sender = FakeSender::new(vec![Ok(7003)]);
-    let mut worker = DeliveryWorker::new(store, sender.clone(), config.notifier.clone());
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
     let outcome = worker.process_one(t1 + Duration::seconds(1)).await.unwrap();
     assert_eq!(
         outcome,
@@ -368,7 +428,12 @@ async fn blocked_destination_stops_all_pending_messages_until_start(pool: PgPool
         Err(SendError::Blocked("bot was blocked".to_owned())),
         Ok(7004),
     ]);
-    let mut worker = DeliveryWorker::new(store.clone(), sender.clone(), config.notifier.clone());
+    let mut worker = DeliveryWorker::new(
+        store.clone(),
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
     let first = last_poll + Duration::seconds(1);
     let outcome = worker.process_one(first).await.unwrap();
     assert_eq!(
@@ -469,7 +534,12 @@ async fn newer_restock_supersedes_older_pending_delivery_for_same_offer(pool: Pg
     );
 
     let sender = FakeSender::new(vec![Ok(7010)]);
-    let mut worker = DeliveryWorker::new(store, sender.clone(), config.notifier.clone());
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
     let outcome = worker
         .process_one(second_restock_at + Duration::seconds(1))
         .await
@@ -494,7 +564,12 @@ async fn stale_pending_delivery_is_canceled_without_calling_telegram(pool: PgPoo
     let store = Store::new(pool.clone());
     let t1 = restock_ready(&pool, &config, &[1001]).await;
     let sender = FakeSender::new(vec![Ok(7020)]);
-    let mut worker = DeliveryWorker::new(store, sender.clone(), config.notifier.clone());
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
 
     let outcome = worker
         .process_one(t1 + Duration::seconds(62))
@@ -519,11 +594,20 @@ async fn retryable_failures_reach_dead_after_max_attempts(pool: PgPool) {
     config.notifier.max_attempts = 2;
     let store = Store::new(pool.clone());
     let t1 = restock_ready(&pool, &config, &[1001]).await;
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t1)
+        .await
+        .unwrap();
     let sender = FakeSender::new(vec![
         Err(SendError::Retryable("network down".to_owned())),
         Err(SendError::Retryable("network still down".to_owned())),
     ]);
-    let mut worker = DeliveryWorker::new(store, sender.clone(), config.notifier.clone());
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
     let first = t1 + Duration::seconds(1);
 
     let outcome = worker.process_one(first).await.unwrap();
@@ -554,6 +638,22 @@ async fn retryable_failures_reach_dead_after_max_attempts(pool: PgPool) {
     assert_eq!(rows[0].1, "dead");
     assert_eq!(rows[0].2, 2);
     assert_eq!(sender.call_count(), 2);
+    let alerts: Vec<(String, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT kind, status, dedupe_key, recipient_chat_id FROM admin_alerts ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].0, "delivery_dead");
+    assert_eq!(alerts[0].1, "pending");
+    assert!(
+        alerts[0]
+            .2
+            .as_deref()
+            .is_some_and(|key| key.starts_with("dead:user_dm:send_failed:"))
+    );
+    assert_eq!(alerts[0].3, ADMIN_ID);
 }
 
 #[sqlx::test]
@@ -561,9 +661,13 @@ async fn delete_me_removes_user_subscriptions_and_pending_deliveries(pool: PgPoo
     let config = base_config();
     let store = Store::new(pool.clone());
     restock_ready(&pool, &config, &[1001]).await;
+    store
+        .enqueue_admin_alert(&[1001], "delete_me_test", None, "delete this", now())
+        .await
+        .unwrap();
     let accounts = AccountsService::new(store.clone(), &config);
     assert!(accounts.delete_user(1001).await.unwrap());
-    for table in ["users", "subscriptions", "deliveries"] {
+    for table in ["users", "subscriptions", "deliveries", "admin_alerts"] {
         let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
             .fetch_one(&pool)
             .await
@@ -585,7 +689,12 @@ async fn delete_me_removes_user_subscriptions_and_pending_deliveries(pool: PgPoo
     );
 
     let sender = FakeSender::new(vec![Ok(7005)]);
-    let mut worker = DeliveryWorker::new(store, sender.clone(), config.notifier.clone());
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
     assert_eq!(
         worker
             .process_one(now() + Duration::seconds(1_000))
@@ -682,4 +791,836 @@ async fn users_only_modify_their_own_subscriptions_and_disabled_targets_are_unav
         .await
         .unwrap_err();
     assert!(matches!(unavailable, ServiceError::NotFound(_)));
+}
+
+#[sqlx::test]
+async fn channel_binding_requires_verified_permissions_and_admin_rights(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    let (_, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    let merchant_id: i64 = sqlx::query_scalar("SELECT merchant_id FROM sources WHERE id = $1")
+        .bind(source_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let verifier = FakeVerifier::new(&[
+        (-1001, FakeChannelReply::Ok("Channel One".to_owned())),
+        (-1002, FakeChannelReply::MissingRights),
+        (-1003, FakeChannelReply::NotChannel),
+    ]);
+    let accounts =
+        AccountsService::new(store.clone(), &config).with_channel_verifier(verifier.clone());
+
+    let denied = accounts
+        .admin_bind_channel(1001, -1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, ServiceError::Unauthorized));
+    assert!(verifier.calls.lock().unwrap().is_empty());
+    let denied_enable = accounts
+        .admin_enable_channel(1001, -1001, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied_enable, ServiceError::Unauthorized));
+
+    let invalid_positive = accounts
+        .admin_bind_channel(ADMIN_ID, 1234, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(invalid_positive, ServiceError::InvalidInput(_)));
+    for (chat_id, expected) in [(-1002, "rights"), (-1003, "channel")] {
+        let error = accounts
+            .admin_bind_channel(ADMIN_ID, chat_id, SubscriptionTarget::Source(source_id), t0)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServiceError::InvalidInput(_)), "{expected}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channels")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "failed verification must not create a channel");
+
+    let first_binding = accounts
+        .admin_bind_channel(ADMIN_ID, -1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+    let same_binding = accounts
+        .admin_bind_channel(ADMIN_ID, -1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+    assert_eq!(first_binding, same_binding);
+    let second_binding = accounts
+        .admin_bind_channel(
+            ADMIN_ID,
+            -1001,
+            SubscriptionTarget::Merchant(merchant_id),
+            t0,
+        )
+        .await
+        .unwrap();
+    assert_ne!(first_binding, second_binding);
+
+    let channel: (String, bool, bool) = sqlx::query_as(
+        "SELECT title, enabled, permission_ok FROM channels WHERE telegram_chat_id = -1001",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(channel, ("Channel One".to_owned(), true, true));
+
+    let denied_list = accounts.admin_list_channels(1001).await.unwrap_err();
+    assert!(matches!(denied_list, ServiceError::Unauthorized));
+    let bindings = accounts.admin_list_channels(ADMIN_ID).await.unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(
+        bindings
+            .iter()
+            .all(|binding| binding.channel_chat_id == -1001)
+    );
+    assert!(
+        bindings
+            .iter()
+            .any(|binding| binding.target_kind == "merchant")
+    );
+    assert!(
+        bindings
+            .iter()
+            .any(|binding| binding.target_kind == "source")
+    );
+
+    let denied_unbind = accounts
+        .admin_unbind_channel(1001, first_binding, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied_unbind, ServiceError::Unauthorized));
+    accounts
+        .admin_unbind_channel(ADMIN_ID, first_binding, t0)
+        .await
+        .unwrap();
+    assert_eq!(
+        accounts.admin_list_channels(ADMIN_ID).await.unwrap().len(),
+        1
+    );
+    let missing = accounts
+        .admin_unbind_channel(ADMIN_ID, first_binding, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, ServiceError::NotFound(_)));
+}
+
+#[sqlx::test]
+async fn channel_posts_once_per_event_when_bound_to_multiple_levels(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (_, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    let merchant_id: i64 = sqlx::query_scalar("SELECT merchant_id FROM sources WHERE id = $1")
+        .bind(source_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let verifier = FakeVerifier::new(&[(-1001, FakeChannelReply::Ok("Channel One".to_owned()))]);
+    let accounts = AccountsService::new(store.clone(), &config).with_channel_verifier(verifier);
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page_offers(&[0])),
+        FakeReply::Page(page_offers(&[1])),
+    ]);
+    let monitor = monitor(&store, &config, fetcher);
+
+    monitor.process_one(t0).await.unwrap();
+    let offer_id: i64 = sqlx::query_scalar("SELECT id FROM offers WHERE external_id = '9001'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for target in [
+        SubscriptionTarget::Source(source_id),
+        SubscriptionTarget::Offer(offer_id),
+        SubscriptionTarget::Merchant(merchant_id),
+    ] {
+        accounts
+            .admin_bind_channel(ADMIN_ID, -1001, target, t0)
+            .await
+            .unwrap();
+    }
+
+    let restock_at = t0 + Duration::seconds(61);
+    monitor.process_one(restock_at).await.unwrap();
+    let rows = delivery_rows(&pool).await;
+    assert_eq!(rows.len(), 1, "channel must receive the event only once");
+    assert_eq!(rows[0].1, "pending");
+    let destinations: Vec<(String, i64)> =
+        sqlx::query_as("SELECT destination_kind, destination_chat_id FROM deliveries ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(destinations, vec![("channel".to_owned(), -1001)]);
+
+    let sender = FakeSender::new(vec![Ok(8100)]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    let outcome = worker
+        .process_one(restock_at + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::Sent {
+            delivery_id: rows[0].0,
+            message_id: 8100,
+        }
+    );
+    {
+        let calls = sender.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, -1001);
+        assert!(calls[0].1.contains("补货通知"));
+        assert!(calls[0].1.contains("VPS 1"));
+    }
+    let alerts: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_alerts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(alerts, 0);
+}
+
+#[sqlx::test]
+async fn channel_unbind_before_send_cancels_pending_delivery(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (_, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    let verifier = FakeVerifier::new(&[(-1001, FakeChannelReply::Ok("Channel One".to_owned()))]);
+    let accounts = AccountsService::new(store.clone(), &config).with_channel_verifier(verifier);
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page_offers(&[0])),
+        FakeReply::Page(page_offers(&[1])),
+    ]);
+    let monitor = monitor(&store, &config, fetcher);
+    monitor.process_one(t0).await.unwrap();
+    let binding_id = accounts
+        .admin_bind_channel(ADMIN_ID, -1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+    let restock_at = t0 + Duration::seconds(61);
+    monitor.process_one(restock_at).await.unwrap();
+    assert_eq!(delivery_rows(&pool).await.len(), 1);
+
+    accounts
+        .admin_unbind_channel(ADMIN_ID, binding_id, restock_at)
+        .await
+        .unwrap();
+    let sender = FakeSender::new(vec![Ok(8110)]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    let outcome = worker
+        .process_one(restock_at + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::Canceled {
+            delivery_id: 1,
+            reason: "subscription_inactive",
+        }
+    );
+    assert_eq!(sender.call_count(), 0);
+    let rows = delivery_rows(&pool).await;
+    assert_eq!(rows[0].1, "canceled");
+    let channel_enabled: bool =
+        sqlx::query_scalar("SELECT enabled FROM channels WHERE telegram_chat_id = -1001")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        channel_enabled,
+        "unbinding must not disable unrelated channel bindings"
+    );
+}
+
+#[sqlx::test]
+async fn channel_loss_pauses_channel_cancels_pending_and_alerts_admins(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    let (_, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    let verifier = FakeVerifier::new(&[(-1001, FakeChannelReply::Ok("Channel One".to_owned()))]);
+    let accounts =
+        AccountsService::new(store.clone(), &config).with_channel_verifier(verifier.clone());
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page_offers(&[0, 0])),
+        FakeReply::Page(page_offers(&[1, 1])),
+    ]);
+    let monitor = monitor(&store, &config, fetcher);
+    monitor.process_one(t0).await.unwrap();
+    accounts
+        .admin_bind_channel(ADMIN_ID, -1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+
+    let restock_at = t0 + Duration::seconds(61);
+    monitor.process_one(restock_at).await.unwrap();
+    assert_eq!(delivery_rows(&pool).await.len(), 2);
+
+    let sender = FakeSender::new(vec![
+        Err(SendError::Blocked(
+            "bot was kicked from the channel".to_owned(),
+        )),
+        Ok(8200),
+    ]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+    let outcome = worker
+        .process_one(restock_at + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliveryOutcome::Dead {
+            delivery_id: 1,
+            error_kind: "channel_unavailable",
+        }
+    );
+    let rows = delivery_rows(&pool).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, "dead");
+    assert_eq!(rows[0].3.as_deref(), Some("channel_unavailable"));
+    assert_eq!(rows[1].1, "canceled");
+    assert_eq!(rows[1].3.as_deref(), Some("channel_unavailable"));
+
+    let channel: (bool, bool, Option<String>) = sqlx::query_as(
+        "SELECT enabled, permission_ok, last_error_kind FROM channels WHERE telegram_chat_id = -1001",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        channel,
+        (false, false, Some("channel_unavailable".to_owned()))
+    );
+    let alert: (String, String, String, i64) = sqlx::query_as(
+        "SELECT kind, status, message, recipient_chat_id FROM admin_alerts ORDER BY id LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(alert.0, "channel_unavailable");
+    assert_eq!(alert.1, "pending");
+    assert!(alert.2.contains("频道发布不可用"));
+    assert!(alert.2.contains("-1001"));
+    assert_eq!(alert.3, ADMIN_ID);
+    let stats = worker.store().queue_stats().await.unwrap();
+    assert_eq!(stats.admin_alerts_pending, 1);
+    assert_eq!(stats.admin_alerts_sending, 0);
+    assert_eq!(stats.admin_alerts_dead, 0);
+
+    let alert_outcome = worker
+        .process_admin_alert(restock_at + Duration::seconds(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        alert_outcome,
+        AlertOutcome::Sent {
+            alert_id: 1,
+            message_id: 8200,
+        }
+    );
+    {
+        let calls = sender.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, ADMIN_ID);
+        assert!(calls[1].1.contains("TGMO 管理员告警"));
+        assert!(calls[1].1.contains("频道发布不可用"));
+    }
+    let alert_status: String = sqlx::query_scalar("SELECT status FROM admin_alerts WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(alert_status, "sent");
+
+    verifier.set(-1001, FakeChannelReply::MissingRights);
+    let denied = accounts
+        .admin_enable_channel(ADMIN_ID, -1001, restock_at + Duration::seconds(3))
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, ServiceError::InvalidInput(_)));
+    verifier.set(-1001, FakeChannelReply::Ok("Channel One".to_owned()));
+    accounts
+        .admin_enable_channel(ADMIN_ID, -1001, restock_at + Duration::seconds(4))
+        .await
+        .unwrap();
+    let enabled: (bool, bool) = sqlx::query_as(
+        "SELECT enabled, permission_ok FROM channels WHERE telegram_chat_id = -1001",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(enabled, (true, true));
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_subscriptions WHERE channel_chat_id = -1001",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(binding_count, 1);
+}
+
+#[sqlx::test]
+async fn five_thousand_deliveries_are_queued_rate_limited_canceled_and_retried(pool: PgPool) {
+    let mut config = base_config();
+    config.notifier.min_interval_ms = 1;
+    config.notifier.per_chat_interval_ms = 0;
+    config.notifier.max_attempts = 3;
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (_, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    let fetcher = FakeFetcher::new(vec![FakeReply::Page(page(0)), FakeReply::Page(page(1))]);
+    let monitor = monitor(&store, &config, fetcher);
+    monitor.process_one(t0).await.unwrap();
+
+    // Five thousand distinct subscribers, inserted as a set to keep setup fast.
+    sqlx::query(
+        r#"
+        INSERT INTO users (telegram_user_id, dm_chat_id)
+        SELECT id, id FROM generate_series(100000, 104999) AS id
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO subscriptions (user_id, source_id, enabled)
+        SELECT id, $1, TRUE FROM generate_series(100000, 104999) AS id
+        "#,
+    )
+    .bind(source_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let restock_at = t0 + Duration::seconds(61);
+    monitor.process_one(restock_at).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deliveries")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        5_000
+    );
+
+    // Two users pause after the event was queued; their rows must be canceled.
+    sqlx::query(
+        r#"
+        UPDATE subscriptions
+        SET enabled = FALSE
+        WHERE user_id IN (100010, 100020)
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let sender = Arc::new(LoadSender {
+        retry_chat_id: 100030,
+        calls: AtomicUsize::new(0),
+        retried: AtomicBool::new(false),
+    });
+    let mut worker = DeliveryWorker::new(
+        store.clone(),
+        sender.clone(),
+        config.notifier.clone(),
+        vec![],
+    );
+    let first_pass_at = restock_at + Duration::seconds(1);
+    let started = Instant::now();
+    let mut sent = 0usize;
+    let mut canceled = 0usize;
+    let mut retry_scheduled = 0usize;
+    let mut retry_at = None;
+    let mut retry_delivery_id = None;
+    loop {
+        match worker.process_one(first_pass_at).await.unwrap() {
+            DeliveryOutcome::Idle => break,
+            DeliveryOutcome::Sent { .. } => sent += 1,
+            DeliveryOutcome::Canceled { .. } => canceled += 1,
+            DeliveryOutcome::RetryScheduled {
+                delivery_id,
+                next_attempt_at,
+                ..
+            } => {
+                retry_scheduled += 1;
+                retry_at = Some(next_attempt_at);
+                retry_delivery_id = Some(delivery_id);
+            }
+            DeliveryOutcome::Dead { error_kind, .. } => {
+                panic!("unexpected dead delivery in load test: {error_kind}")
+            }
+        }
+    }
+    assert_eq!(sent, 4_997);
+    assert_eq!(canceled, 2);
+    assert_eq!(retry_scheduled, 1);
+    assert_eq!(sender.calls.load(Ordering::SeqCst), 4_998);
+
+    let retry_at = retry_at.expect("one delivery should have been rate limited");
+    let retried = worker.process_one(retry_at).await.unwrap();
+    assert_eq!(
+        retried,
+        DeliveryOutcome::Sent {
+            delivery_id: retry_delivery_id.expect("retry delivery ID"),
+            message_id: 100030,
+        }
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_secs(4),
+        "1 ms global pacing over 4,999 sends should take at least ~5s, got {elapsed:?}"
+    );
+    assert_eq!(sender.calls.load(Ordering::SeqCst), 4_999);
+    assert_eq!(
+        worker.process_one(retry_at).await.unwrap(),
+        DeliveryOutcome::Idle
+    );
+
+    let status_counts: Vec<(String, i64)> =
+        sqlx::query_as("SELECT status, count(*) FROM deliveries GROUP BY status ORDER BY status")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        status_counts,
+        vec![("canceled".to_owned(), 2), ("sent".to_owned(), 4_998),]
+    );
+    let stats = store.queue_stats().await.unwrap();
+    assert_eq!(stats.pending, 0);
+    assert_eq!(stats.sending, 0);
+    assert_eq!(stats.dead, 0);
+}
+
+struct LoadSender {
+    retry_chat_id: i64,
+    calls: AtomicUsize,
+    retried: AtomicBool,
+}
+
+#[async_trait]
+impl MessageSender for LoadSender {
+    async fn send_html(&self, chat_id: i64, _html: &str) -> Result<i64, SendError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if chat_id == self.retry_chat_id && !self.retried.swap(true, Ordering::SeqCst) {
+            return Err(SendError::RetryAfter { seconds: 1 });
+        }
+        Ok(chat_id)
+    }
+}
+
+#[sqlx::test]
+async fn admin_alert_queue_retries_and_escapes_plain_text(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    store
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    store
+        .enqueue_admin_alert(
+            &[ADMIN_ID],
+            "test_alert",
+            None,
+            "Something <unsafe> & raw",
+            t0,
+        )
+        .await
+        .unwrap();
+    let sender = FakeSender::new(vec![Err(SendError::RetryAfter { seconds: 2 }), Ok(8300)]);
+    let mut worker = DeliveryWorker::new(
+        store,
+        sender.clone(),
+        config.notifier.clone(),
+        vec![ADMIN_ID],
+    );
+
+    let outcome = worker.process_admin_alert(t0).await.unwrap();
+    assert_eq!(
+        outcome,
+        AlertOutcome::RetryScheduled {
+            alert_id: 1,
+            error_kind: "rate_limited",
+            next_attempt_at: t0 + Duration::seconds(2),
+        }
+    );
+    let state: (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM admin_alerts WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("pending".to_owned(), 1));
+    assert_eq!(sender.call_count(), 1);
+
+    let outcome = worker
+        .process_admin_alert(t0 + Duration::seconds(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        AlertOutcome::Sent {
+            alert_id: 1,
+            message_id: 8300,
+        }
+    );
+    assert_eq!(sender.call_count(), 2);
+    let status: String = sqlx::query_scalar("SELECT status FROM admin_alerts WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "sent");
+    let calls = sender.calls.lock().unwrap();
+    assert!(calls[0].1.contains("TGMO 管理员告警"));
+    assert!(calls[0].1.contains("Something &lt;unsafe&gt; &amp; raw"));
+    assert!(!calls[0].1.contains("<unsafe>"));
+}
+
+#[sqlx::test]
+async fn retention_prune_removes_only_old_terminal_history(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (_, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    let merchant_id: i64 = sqlx::query_scalar("SELECT merchant_id FROM sources WHERE id = $1")
+        .bind(source_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let old = t0 - Duration::days(40);
+    let recent = t0 - Duration::days(5);
+
+    let offer_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO offers (
+            merchant_id, external_id, authoritative_source_id,
+            canonical_url, name
+        )
+        VALUES ($1, 'prune-offer', $2, 'https://merchant.example/prune', 'Prune')
+        RETURNING id
+        "#,
+    )
+    .bind(merchant_id)
+    .bind(source_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let event_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO events (
+            offer_id, kind, from_state, to_state, transition_version, occurred_at
+        )
+        VALUES ($1, 'restock', 'out_of_stock', 'in_stock', 1, $2)
+        RETURNING id
+        "#,
+    )
+    .bind(offer_id)
+    .bind(old)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO deliveries (
+            event_id, destination_kind, destination_chat_id, status, attempts,
+            sent_at, telegram_message_id, created_at
+        )
+        VALUES ($1, 'user_dm', 1001, 'sent', 1, $2, 1001, $2)
+        "#,
+    )
+    .bind(event_id)
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO deliveries (
+            event_id, destination_kind, destination_chat_id, status, attempts,
+            sent_at, telegram_message_id, created_at
+        )
+        VALUES ($1, 'user_dm', 1002, 'sent', 1, $2, 1002, $2)
+        "#,
+    )
+    .bind(event_id)
+    .bind(recent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO deliveries (
+            event_id, destination_kind, destination_chat_id, status,
+            last_error_kind, last_error_at, created_at
+        )
+        VALUES ($1, 'user_dm', 1003, 'canceled', 'superseded', $2, $2)
+        "#,
+    )
+    .bind(event_id)
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO deliveries (
+            event_id, destination_kind, destination_chat_id, status,
+            last_error_kind, last_error_at, created_at
+        )
+        VALUES ($1, 'user_dm', 1004, 'dead', 'send_failed', $2, $2)
+        "#,
+    )
+    .bind(event_id)
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO deliveries (
+            event_id, destination_kind, destination_chat_id, status,
+            next_attempt_at, created_at
+        )
+        VALUES ($1, 'user_dm', 1005, 'pending', $2, $2)
+        "#,
+    )
+    .bind(event_id)
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO admin_alerts (
+            recipient_chat_id, kind, message, status, attempts,
+            sent_at, telegram_message_id, created_at
+        )
+        VALUES (9000, 'old_sent', 'old', 'sent', 1, $1, 2001, $1)
+        "#,
+    )
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO admin_alerts (
+            recipient_chat_id, kind, message, status, attempts,
+            sent_at, telegram_message_id, created_at
+        )
+        VALUES (9000, 'recent_sent', 'recent', 'sent', 1, $1, 2002, $1)
+        "#,
+    )
+    .bind(recent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO admin_alerts (
+            recipient_chat_id, kind, message, status, last_error_kind,
+            last_error_at, created_at
+        )
+        VALUES (9000, 'old_dead', 'old', 'dead', 'send_failed', $1, $1)
+        "#,
+    )
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO admin_alerts (
+            recipient_chat_id, kind, message, status, next_attempt_at, created_at
+        )
+        VALUES (9000, 'old_pending', 'pending', 'pending', $1, $1)
+        "#,
+    )
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO admin_audit (
+            admin_user_id, action, target_type, target_id, created_at
+        )
+        VALUES (9000, 'old.audit', 'test', '1', $1), (9000, 'new.audit', 'test', '2', $2)
+        "#,
+    )
+    .bind(old)
+    .bind(recent)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let report = store.prune_terminal_records(t0, 30).await.unwrap();
+    assert_eq!(report.cutoff, t0 - Duration::days(30));
+    assert_eq!(report.deliveries_deleted, 3);
+    assert_eq!(report.admin_alerts_deleted, 2);
+    assert_eq!(report.admin_audit_deleted, 1);
+
+    let delivery_statuses: Vec<(String, i64)> =
+        sqlx::query_as("SELECT status, count(*) FROM deliveries GROUP BY status ORDER BY status")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        delivery_statuses,
+        vec![("pending".to_owned(), 1), ("sent".to_owned(), 1)]
+    );
+    let alert_statuses: Vec<(String, i64)> =
+        sqlx::query_as("SELECT status, count(*) FROM admin_alerts GROUP BY status ORDER BY status")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        alert_statuses,
+        vec![("pending".to_owned(), 1), ("sent".to_owned(), 1)]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_audit")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
 }

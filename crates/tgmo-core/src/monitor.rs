@@ -21,6 +21,7 @@ pub struct Monitor {
     fetcher: Arc<dyn PageFetcher>,
     adapters: AdapterRegistry,
     config: WorkerConfig,
+    admin_user_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,12 +52,14 @@ impl Monitor {
         fetcher: Arc<dyn PageFetcher>,
         adapters: AdapterRegistry,
         config: WorkerConfig,
+        admin_user_ids: Vec<i64>,
     ) -> Self {
         Self {
             store,
             fetcher,
             adapters,
             config,
+            admin_user_ids,
         }
     }
 
@@ -121,7 +124,7 @@ impl Monitor {
                 let next = self.success_schedule(&job, now);
                 let outcome = self
                     .store
-                    .record_source_success(&job, &output, now, next)
+                    .record_source_success(&job, &output, now, next, &self.admin_user_ids)
                     .await
                     .map_err(MonitorError::Database)?;
                 Ok(ProcessOutcome::Polled {
@@ -169,6 +172,8 @@ impl Monitor {
                 summary,
                 next_check_at,
                 now,
+                &self.admin_user_ids,
+                self.config.source_failure_alert_threshold,
             )
             .await
             .map_err(MonitorError::Database)?;
@@ -256,6 +261,7 @@ mod tests {
             Arc::new(FakeFetcher),
             AdapterRegistry::builtin(),
             WorkerConfig::default(),
+            vec![],
         );
         let now = Utc::now();
         let next = monitor.failure_schedule(&job(60, 0, 0), now, None, None);
@@ -280,6 +286,7 @@ mod tests {
             Arc::new(FakeFetcher),
             AdapterRegistry::builtin(),
             WorkerConfig::default(),
+            vec![],
         );
         let now = Utc::now();
         let next = monitor.success_schedule(&job(60, 0, 0), now);

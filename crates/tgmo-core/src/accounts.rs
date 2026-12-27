@@ -1,6 +1,6 @@
 //! Authorization and operator-facing account/subscription operations.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -8,10 +8,13 @@ use url::Url;
 
 use crate::{
     adapters::AdapterRegistry,
+    channels::{ChannelVerifier, UnavailableChannelVerifier},
     config::Config,
     domain::SubscriptionTarget,
     http::validate_source_url,
-    store::{MerchantSummary, QueueStats, SourceSummary, Store, SubscriptionItem},
+    store::{
+        ChannelBindingSummary, MerchantSummary, QueueStats, SourceSummary, Store, SubscriptionItem,
+    },
 };
 
 #[derive(Clone)]
@@ -21,6 +24,7 @@ pub struct AccountsService {
     admin_user_ids: HashSet<i64>,
     allow_private_hosts: bool,
     source_defaults: crate::config::SourceDefaults,
+    channel_verifier: Arc<dyn ChannelVerifier>,
 }
 
 #[derive(Debug, Error)]
@@ -45,7 +49,13 @@ impl AccountsService {
             admin_user_ids: config.admin_user_ids.clone(),
             allow_private_hosts: config.fetch.allow_private_hosts,
             source_defaults: config.source_defaults.clone(),
+            channel_verifier: Arc::new(UnavailableChannelVerifier),
         }
+    }
+
+    pub fn with_channel_verifier(mut self, verifier: Arc<dyn ChannelVerifier>) -> Self {
+        self.channel_verifier = verifier;
+        self
     }
 
     pub fn store(&self) -> &Store {
@@ -256,6 +266,124 @@ impl AccountsService {
     ) -> Result<Vec<SourceSummary>, ServiceError> {
         self.ensure_admin(actor_user_id)?;
         self.store.list_source_health().await.map_err(Into::into)
+    }
+
+    pub async fn admin_bind_channel(
+        &self,
+        actor_user_id: i64,
+        channel_chat_id: i64,
+        target: SubscriptionTarget,
+        now: DateTime<Utc>,
+    ) -> Result<i64, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if channel_chat_id >= 0 {
+            return Err(ServiceError::InvalidInput(
+                "channel chat ID must be the negative numeric Telegram channel ID".to_owned(),
+            ));
+        }
+        if !self
+            .store
+            .target_available(target)
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::NotFound(
+                "channel subscription target is missing or disabled".to_owned(),
+            ));
+        }
+
+        let verified = self
+            .channel_verifier
+            .verify(channel_chat_id)
+            .await
+            .map_err(|error| {
+                ServiceError::InvalidInput(format!("channel verification failed: {error}"))
+            })?;
+        if verified.chat_id != channel_chat_id {
+            return Err(ServiceError::InvalidInput(
+                "Telegram returned a different channel ID".to_owned(),
+            ));
+        }
+        self.store
+            .upsert_channel_binding(
+                actor_user_id,
+                verified.chat_id,
+                &verified.title,
+                target,
+                now,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn admin_unbind_channel(
+        &self,
+        actor_user_id: i64,
+        binding_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if binding_id <= 0 {
+            return Err(ServiceError::InvalidInput(
+                "binding ID must be positive".to_owned(),
+            ));
+        }
+        let removed = self
+            .store
+            .admin_unbind_channel(actor_user_id, binding_id, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if removed.is_none() {
+            return Err(ServiceError::NotFound(format!(
+                "channel binding not found: {binding_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn admin_enable_channel(
+        &self,
+        actor_user_id: i64,
+        channel_chat_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if channel_chat_id >= 0 {
+            return Err(ServiceError::InvalidInput(
+                "channel chat ID must be the negative numeric Telegram channel ID".to_owned(),
+            ));
+        }
+        let verified = self
+            .channel_verifier
+            .verify(channel_chat_id)
+            .await
+            .map_err(|error| {
+                ServiceError::InvalidInput(format!("channel verification failed: {error}"))
+            })?;
+        if verified.chat_id != channel_chat_id {
+            return Err(ServiceError::InvalidInput(
+                "Telegram returned a different channel ID".to_owned(),
+            ));
+        }
+        let updated = self
+            .store
+            .admin_enable_channel(actor_user_id, verified.chat_id, &verified.title, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if !updated {
+            return Err(ServiceError::NotFound(format!(
+                "channel not found: {channel_chat_id}; bind it first"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn admin_list_channels(
+        &self,
+        actor_user_id: i64,
+    ) -> Result<Vec<ChannelBindingSummary>, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        self.store.list_channel_bindings().await.map_err(Into::into)
     }
 
     pub async fn admin_queue_stats(&self, actor_user_id: i64) -> Result<QueueStats, ServiceError> {

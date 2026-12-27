@@ -1,7 +1,7 @@
 //! PostgreSQL persistence, claiming, transactional event/delivery creation,
 //! and diagnostic queries.
 
-use std::str::FromStr;
+use std::{collections::HashSet, str::FromStr};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -12,7 +12,10 @@ use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use crate::{
     adapters::AdapterOutput,
     config::SourceDefaults,
-    domain::{DetectionDecision, DetectionPolicy, StateSnapshot, StockState, decide_detection},
+    domain::{
+        DetectionDecision, DetectionPolicy, StateSnapshot, StockState, SubscriptionTarget,
+        decide_detection,
+    },
     http::FetchError,
 };
 
@@ -213,6 +216,9 @@ pub struct QueueStats {
     pub sending: i64,
     pub dead: i64,
     pub canceled: i64,
+    pub admin_alerts_pending: i64,
+    pub admin_alerts_sending: i64,
+    pub admin_alerts_dead: i64,
     pub oldest_pending_at: Option<DateTime<Utc>>,
 }
 
@@ -221,6 +227,7 @@ pub struct DeliveryJob {
     pub delivery_id: i64,
     pub event_id: i64,
     pub chat_id: i64,
+    pub destination_kind: String,
     pub attempts: i32,
     pub offer_id: i64,
     pub offer_name: String,
@@ -228,6 +235,33 @@ pub struct DeliveryJob {
     pub attributes: Value,
     pub merchant_name: String,
     pub occurred_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AdminAlertJob {
+    pub alert_id: i64,
+    pub recipient_chat_id: i64,
+    pub message: String,
+    pub attempts: i32,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ChannelBindingSummary {
+    pub binding_id: i64,
+    pub channel_chat_id: i64,
+    pub title: String,
+    pub channel_enabled: bool,
+    pub permission_ok: bool,
+    pub target_kind: String,
+    pub target_title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneReport {
+    pub cutoff: DateTime<Utc>,
+    pub deliveries_deleted: u64,
+    pub admin_alerts_deleted: u64,
+    pub admin_audit_deleted: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +321,7 @@ impl Store {
     }
 
     /// Record a fetch/parse failure without touching any offer state.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_source_failure(
         &self,
         source_id: i64,
@@ -295,14 +330,43 @@ impl Store {
         summary: &str,
         next_check_at: DateTime<Utc>,
         now: DateTime<Utc>,
+        alert_admin_chat_ids: &[i64],
+        alert_after_consecutive_failures: u32,
     ) -> Result<()> {
-        let result = sqlx::query(
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting source failure transaction")?;
+        let source = sqlx::query_as::<_, (i32, Option<DateTime<Utc>>, String, String, String)>(
+            r#"
+            SELECT
+                s.consecutive_failures,
+                s.last_success_at,
+                m.name,
+                s.label,
+                s.health
+            FROM sources s
+            JOIN merchants m ON m.id = s.merchant_id
+            WHERE s.id = $1
+            FOR UPDATE OF s
+            "#,
+        )
+        .bind(source_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("locking source for failure update")?
+        .ok_or_else(|| anyhow!("source {source_id} not found while recording failure"))?;
+        let (previous_failures, last_success_at, merchant_name, label, previous_health) = source;
+        let consecutive_failures = previous_failures.saturating_add(1);
+
+        sqlx::query(
             r#"
             UPDATE sources
             SET health = $2,
                 last_error_kind = $3,
                 last_error_at = $4,
-                consecutive_failures = consecutive_failures + 1,
+                consecutive_failures = $7,
                 last_check_summary = $5,
                 next_check_at = $6,
                 locked_until = NULL,
@@ -316,15 +380,34 @@ impl Store {
         .bind(now)
         .bind(summary)
         .bind(next_check_at)
-        .execute(&self.pool)
+        .bind(consecutive_failures)
+        .execute(&mut *tx)
         .await
         .context("recording source failure")?;
 
-        if result.rows_affected() != 1 {
-            return Err(anyhow!(
-                "source {source_id} not found while recording failure"
-            ));
+        let blocked_transition = health == "blocked" && previous_health != "blocked";
+        let threshold_reached = alert_after_consecutive_failures > 0
+            && consecutive_failures == alert_after_consecutive_failures as i32;
+        if alert_after_consecutive_failures > 0
+            && (blocked_transition || (threshold_reached && previous_health != "blocked"))
+        {
+            let message = format!(
+                "数据源连续失败\n商家：{merchant_name}\n数据源：#{source_id} {label}\n健康：{health}\n错误：{error_kind}\n连续失败：{consecutive_failures} 次\n最近成功：{}\n\n系统会继续按退避重试。使用 /admin sources 查看数据源状态。",
+                last_success_at
+                    .map(format_utc)
+                    .unwrap_or_else(|| "从未成功".to_owned())
+            );
+            insert_admin_alerts_tx(
+                &mut tx,
+                alert_admin_chat_ids,
+                "source_failure",
+                None,
+                &message,
+                now,
+            )
+            .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -337,6 +420,7 @@ impl Store {
         output: &AdapterOutput,
         now: DateTime<Utc>,
         next_check_at: DateTime<Utc>,
+        alert_admin_chat_ids: &[i64],
     ) -> Result<ApplyOutcome> {
         if output.offers.is_empty() {
             return Err(anyhow!(
@@ -349,6 +433,12 @@ impl Store {
             .begin()
             .await
             .context("starting observation transaction")?;
+        let previous_health: String =
+            sqlx::query_scalar("SELECT health FROM sources WHERE id = $1 FOR UPDATE")
+                .bind(job.source_id)
+                .fetch_one(&mut *tx)
+                .await
+                .context("locking source for health transition")?;
         let mut events_created = 0usize;
         let mut seen_offer_ids = Vec::with_capacity(output.offers.len());
 
@@ -592,6 +682,50 @@ impl Store {
                             .await
                             .context("fanning out restock deliveries")?;
 
+                            sqlx::query(
+                                r#"
+                                INSERT INTO deliveries (
+                                    event_id, destination_kind, destination_chat_id
+                                )
+                                SELECT DISTINCT
+                                    $1, 'channel', c.telegram_chat_id
+                                FROM channel_subscriptions cs
+                                JOIN channels c
+                                  ON c.telegram_chat_id = cs.channel_chat_id
+                                JOIN offers o ON o.id = $2
+                                JOIN merchants m ON m.id = o.merchant_id
+                                WHERE cs.enabled
+                                  AND c.enabled
+                                  AND c.permission_ok
+                                  AND m.enabled
+                                  AND o.active
+                                  AND (
+                                      cs.merchant_id = o.merchant_id
+                                      OR cs.offer_id = o.id
+                                      OR (
+                                          cs.source_id IS NOT NULL
+                                          AND EXISTS (
+                                              SELECT 1
+                                              FROM source_offers so
+                                              JOIN sources src ON src.id = so.source_id
+                                              WHERE so.source_id = cs.source_id
+                                                AND so.offer_id = o.id
+                                                AND so.visible
+                                                AND src.enabled
+                                                AND src.merchant_id = o.merchant_id
+                                          )
+                                      )
+                                  )
+                                ON CONFLICT (event_id, destination_kind, destination_chat_id)
+                                DO NOTHING
+                                "#,
+                            )
+                            .bind(event_id)
+                            .bind(offer_row.id)
+                            .execute(&mut *tx)
+                            .await
+                            .context("fanning out channel restock deliveries")?;
+
                             // A newer restock for the same offer supersedes older
                             // pending copies for the same destination. This keeps a
                             // delayed queue from delivering obsolete stock notices.
@@ -687,6 +821,27 @@ impl Store {
         .execute(&mut *tx)
         .await
         .context("finishing successful source poll")?;
+
+        if degraded && previous_health != "degraded" {
+            let problem = error_kind.unwrap_or("partial_parse");
+            let message = format!(
+                "数据源解析不完整\n商家：{}\n数据源：#{} {}\n健康：degraded\n问题：{problem}\n本次检查：商品 {} 个，警告 {} 条\n\n已保留上一次确认的库存状态，不会用未知值生成补货。请检查适配器或页面结构；恢复健康前不会重复提醒。",
+                job.merchant_name,
+                job.source_id,
+                job.label,
+                output.offers.len(),
+                output.warnings.len()
+            );
+            insert_admin_alerts_tx(
+                &mut tx,
+                alert_admin_chat_ids,
+                "source_degraded",
+                None,
+                &message,
+                now,
+            )
+            .await?;
+        }
 
         tx.commit()
             .await
@@ -789,6 +944,10 @@ impl Store {
         // Remove the destination's delivery history as part of the user's data
         // deletion request. Events themselves contain no personal data.
         sqlx::query("DELETE FROM deliveries WHERE destination_chat_id = $1")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM admin_alerts WHERE recipient_chat_id = $1")
             .bind(chat_id)
             .execute(&mut *tx)
             .await?;
@@ -1228,6 +1387,227 @@ impl Store {
         .context("listing source health")
     }
 
+    /// Insert or re-enable a channel binding after the Bot layer has verified
+    /// the channel type and post permission through Telegram.
+    pub async fn upsert_channel_binding(
+        &self,
+        admin_user_id: i64,
+        channel_chat_id: i64,
+        title: &str,
+        target: SubscriptionTarget,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO channels (
+                telegram_chat_id, title, enabled, permission_ok,
+                last_verified_at, created_at, updated_at
+            )
+            VALUES ($1, $2, TRUE, TRUE, $3, $3, $3)
+            ON CONFLICT (telegram_chat_id)
+            DO UPDATE SET
+                title = EXCLUDED.title,
+                enabled = TRUE,
+                permission_ok = TRUE,
+                last_verified_at = EXCLUDED.last_verified_at,
+                last_error_kind = NULL,
+                last_error_at = NULL,
+                updated_at = EXCLUDED.updated_at
+            "#,
+        )
+        .bind(channel_chat_id)
+        .bind(title)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .context("upserting verified channel")?;
+
+        let binding_id: i64 = match target {
+            SubscriptionTarget::Merchant(merchant_id) => {
+                sqlx::query_scalar(
+                    r#"
+                    INSERT INTO channel_subscriptions (
+                        channel_chat_id, merchant_id, enabled, created_at, updated_at
+                    )
+                    VALUES ($1, $2, TRUE, $3, $3)
+                    ON CONFLICT (channel_chat_id, merchant_id)
+                        WHERE merchant_id IS NOT NULL
+                    DO UPDATE SET enabled = TRUE, updated_at = EXCLUDED.updated_at
+                    RETURNING id
+                    "#,
+                )
+                .bind(channel_chat_id)
+                .bind(merchant_id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+            }
+            SubscriptionTarget::Source(source_id) => {
+                sqlx::query_scalar(
+                    r#"
+                    INSERT INTO channel_subscriptions (
+                        channel_chat_id, source_id, enabled, created_at, updated_at
+                    )
+                    VALUES ($1, $2, TRUE, $3, $3)
+                    ON CONFLICT (channel_chat_id, source_id)
+                        WHERE source_id IS NOT NULL
+                    DO UPDATE SET enabled = TRUE, updated_at = EXCLUDED.updated_at
+                    RETURNING id
+                    "#,
+                )
+                .bind(channel_chat_id)
+                .bind(source_id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+            }
+            SubscriptionTarget::Offer(offer_id) => {
+                sqlx::query_scalar(
+                    r#"
+                    INSERT INTO channel_subscriptions (
+                        channel_chat_id, offer_id, enabled, created_at, updated_at
+                    )
+                    VALUES ($1, $2, TRUE, $3, $3)
+                    ON CONFLICT (channel_chat_id, offer_id)
+                        WHERE offer_id IS NOT NULL
+                    DO UPDATE SET enabled = TRUE, updated_at = EXCLUDED.updated_at
+                    RETURNING id
+                    "#,
+                )
+                .bind(channel_chat_id)
+                .bind(offer_id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+            }
+        }
+        .context("upserting channel subscription")?;
+
+        write_admin_audit(
+            &mut tx,
+            admin_user_id,
+            "channel.bind",
+            "channel",
+            &channel_chat_id.to_string(),
+            json!({
+                "binding_id": binding_id,
+                "title": title,
+                "target_kind": target.kind(),
+                "target_id": target.id()
+            }),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(binding_id)
+    }
+
+    pub async fn admin_unbind_channel(
+        &self,
+        admin_user_id: i64,
+        binding_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let channel_chat_id: Option<i64> = sqlx::query_scalar(
+            "DELETE FROM channel_subscriptions WHERE id = $1 RETURNING channel_chat_id",
+        )
+        .bind(binding_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("deleting channel subscription")?;
+        let Some(channel_chat_id) = channel_chat_id else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        write_admin_audit(
+            &mut tx,
+            admin_user_id,
+            "channel.unbind",
+            "channel_binding",
+            &binding_id.to_string(),
+            json!({"channel_chat_id": channel_chat_id}),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(channel_chat_id))
+    }
+
+    pub async fn admin_enable_channel(
+        &self,
+        admin_user_id: i64,
+        channel_chat_id: i64,
+        title: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE channels
+            SET title = $2,
+                enabled = TRUE,
+                permission_ok = TRUE,
+                last_verified_at = $3,
+                last_error_kind = NULL,
+                last_error_at = NULL,
+                updated_at = $3
+            WHERE telegram_chat_id = $1
+            RETURNING telegram_chat_id
+            "#,
+        )
+        .bind(channel_chat_id)
+        .bind(title)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("re-enabling verified channel")?;
+        if updated.is_some() {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                "channel.enable",
+                "channel",
+                &channel_chat_id.to_string(),
+                json!({"title": title}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(updated.is_some())
+    }
+
+    pub async fn list_channel_bindings(&self) -> Result<Vec<ChannelBindingSummary>> {
+        sqlx::query_as::<_, ChannelBindingSummary>(
+            r#"
+            SELECT
+                cs.id AS binding_id,
+                c.telegram_chat_id AS channel_chat_id,
+                c.title,
+                c.enabled AS channel_enabled,
+                c.permission_ok,
+                CASE
+                    WHEN cs.merchant_id IS NOT NULL THEN 'merchant'
+                    WHEN cs.source_id IS NOT NULL THEN 'source'
+                    ELSE 'offer'
+                END AS target_kind,
+                COALESCE(m.name, src.label, o.name) AS target_title
+            FROM channel_subscriptions cs
+            JOIN channels c ON c.telegram_chat_id = cs.channel_chat_id
+            LEFT JOIN merchants m ON m.id = cs.merchant_id
+            LEFT JOIN sources src ON src.id = cs.source_id
+            LEFT JOIN offers o ON o.id = cs.offer_id
+            WHERE cs.enabled
+            ORDER BY c.telegram_chat_id, cs.id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("listing channel bindings")
+    }
+
     pub async fn queue_stats(&self) -> Result<QueueStats> {
         sqlx::query_as::<_, QueueStats>(
             r#"
@@ -1236,6 +1616,18 @@ impl Store {
                 count(*) FILTER (WHERE status = 'sending') AS sending,
                 count(*) FILTER (WHERE status = 'dead') AS dead,
                 count(*) FILTER (WHERE status = 'canceled') AS canceled,
+                (
+                    SELECT count(*) FROM admin_alerts
+                    WHERE status = 'pending'
+                ) AS admin_alerts_pending,
+                (
+                    SELECT count(*) FROM admin_alerts
+                    WHERE status = 'sending'
+                ) AS admin_alerts_sending,
+                (
+                    SELECT count(*) FROM admin_alerts
+                    WHERE status = 'dead'
+                ) AS admin_alerts_dead,
                 min(next_attempt_at) FILTER (WHERE status = 'pending') AS oldest_pending_at
             FROM deliveries
             "#,
@@ -1243,6 +1635,58 @@ impl Store {
         .fetch_one(&self.pool)
         .await
         .context("reading delivery queue stats")
+    }
+
+    /// Remove terminal delivery/alert history and old administrator audit rows
+    /// older than the retention window. Pending/sending work, users,
+    /// subscriptions, channels, offers, state, and events are never deleted.
+    pub async fn prune_terminal_records(
+        &self,
+        now: DateTime<Utc>,
+        retention_days: u64,
+    ) -> Result<PruneReport> {
+        if !(1..=36_500).contains(&retention_days) {
+            return Err(anyhow!("retention_days must be between 1 and 36500"));
+        }
+        let cutoff = now - chrono::Duration::days(retention_days as i64);
+        let mut tx = self.pool.begin().await?;
+        let deliveries_deleted = sqlx::query(
+            r#"
+            DELETE FROM deliveries
+            WHERE status IN ('sent', 'canceled', 'dead')
+              AND COALESCE(sent_at, last_error_at, created_at) < $1
+            "#,
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await
+        .context("pruning terminal deliveries")?
+        .rows_affected();
+        let admin_alerts_deleted = sqlx::query(
+            r#"
+            DELETE FROM admin_alerts
+            WHERE status IN ('sent', 'canceled', 'dead')
+              AND COALESCE(sent_at, last_error_at, created_at) < $1
+            "#,
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await
+        .context("pruning terminal administrator alerts")?
+        .rows_affected();
+        let admin_audit_deleted = sqlx::query("DELETE FROM admin_audit WHERE created_at < $1")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await
+            .context("pruning old administrator audit rows")?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(PruneReport {
+            cutoff,
+            deliveries_deleted,
+            admin_alerts_deleted,
+            admin_audit_deleted,
+        })
     }
 }
 
@@ -1273,6 +1717,76 @@ async fn write_admin_audit(
     .await
     .context("writing admin audit")?;
     Ok(())
+}
+
+async fn insert_admin_alerts_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    recipient_chat_ids: &[i64],
+    kind: &str,
+    dedupe_key: Option<&str>,
+    message: &str,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let mut seen = HashSet::new();
+    let mut inserted = 0usize;
+    for recipient_chat_id in recipient_chat_ids {
+        if !seen.insert(*recipient_chat_id) {
+            continue;
+        }
+        // Only reachable, registered administrator chats can receive alerts.
+        // This also makes /delete_me stop future administrator alerts and
+        // avoids queuing messages Telegram cannot deliver.
+        let reachable: Option<bool> =
+            sqlx::query_scalar("SELECT dm_reachable FROM users WHERE dm_chat_id = $1")
+                .bind(recipient_chat_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .context("checking administrator alert recipient")?;
+        if reachable != Some(true) {
+            continue;
+        }
+        if let Some(dedupe_key) = dedupe_key {
+            let already_exists: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM admin_alerts
+                    WHERE recipient_chat_id = $1 AND dedupe_key = $2
+                )
+                "#,
+            )
+            .bind(recipient_chat_id)
+            .bind(dedupe_key)
+            .fetch_one(&mut **tx)
+            .await
+            .context("checking administrator alert dedupe key")?;
+            if already_exists {
+                continue;
+            }
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO admin_alerts (
+                recipient_chat_id, kind, dedupe_key, message, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(recipient_chat_id)
+        .bind(kind)
+        .bind(dedupe_key)
+        .bind(message)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .context("inserting administrator alert")?;
+        inserted += 1;
+    }
+    Ok(inserted)
+}
+
+fn format_utc(time: DateTime<Utc>) -> String {
+    time.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,6 +1827,7 @@ impl Store {
                 d.id AS delivery_id,
                 d.event_id,
                 d.destination_chat_id AS chat_id,
+                d.destination_kind,
                 d.attempts,
                 e.offer_id,
                 o.name AS offer_name,
@@ -1341,34 +1856,75 @@ impl Store {
                 JOIN events e ON e.id = d.event_id
                 JOIN offers o ON o.id = e.offer_id
                 JOIN merchants m ON m.id = o.merchant_id
-                JOIN users u ON u.dm_chat_id = d.destination_chat_id
                 WHERE d.id = $1
-                  AND d.destination_kind = 'user_dm'
-                  AND u.dm_reachable
                   AND m.enabled
                   AND o.active
-                  AND EXISTS (
-                      SELECT 1
-                      FROM subscriptions s
-                      WHERE s.user_id = u.telegram_user_id
-                        AND s.enabled
-                        AND (
-                            s.merchant_id = o.merchant_id
-                            OR s.offer_id = o.id
-                            OR (
-                                s.source_id IS NOT NULL
+                  AND (
+                      (
+                          d.destination_kind = 'user_dm'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM users u
+                              WHERE u.dm_chat_id = d.destination_chat_id
+                                AND u.dm_reachable
                                 AND EXISTS (
                                     SELECT 1
-                                    FROM source_offers so
-                                    JOIN sources src ON src.id = so.source_id
-                                    WHERE so.source_id = s.source_id
-                                      AND so.offer_id = o.id
-                                      AND so.visible
-                                      AND src.enabled
-                                      AND src.merchant_id = o.merchant_id
+                                    FROM subscriptions s
+                                    WHERE s.user_id = u.telegram_user_id
+                                      AND s.enabled
+                                      AND (
+                                          s.merchant_id = o.merchant_id
+                                          OR s.offer_id = o.id
+                                          OR (
+                                              s.source_id IS NOT NULL
+                                              AND EXISTS (
+                                                  SELECT 1
+                                                  FROM source_offers so
+                                                  JOIN sources src ON src.id = so.source_id
+                                                  WHERE so.source_id = s.source_id
+                                                    AND so.offer_id = o.id
+                                                    AND so.visible
+                                                    AND src.enabled
+                                                    AND src.merchant_id = o.merchant_id
+                                              )
+                                          )
+                                      )
                                 )
-                            )
-                        )
+                          )
+                      )
+                      OR (
+                          d.destination_kind = 'channel'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM channels c
+                              WHERE c.telegram_chat_id = d.destination_chat_id
+                                AND c.enabled
+                                AND c.permission_ok
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM channel_subscriptions cs
+                                    WHERE cs.channel_chat_id = c.telegram_chat_id
+                                      AND cs.enabled
+                                      AND (
+                                          cs.merchant_id = o.merchant_id
+                                          OR cs.offer_id = o.id
+                                          OR (
+                                              cs.source_id IS NOT NULL
+                                              AND EXISTS (
+                                                  SELECT 1
+                                                  FROM source_offers so
+                                                  JOIN sources src ON src.id = so.source_id
+                                                  WHERE so.source_id = cs.source_id
+                                                    AND so.offer_id = o.id
+                                                    AND so.visible
+                                                    AND src.enabled
+                                                    AND src.merchant_id = o.merchant_id
+                                              )
+                                          )
+                                      )
+                                )
+                          )
+                      )
                   )
             )
             "#,
@@ -1516,6 +2072,264 @@ impl Store {
         .await
         .context("canceling other pending deliveries for unreachable destination")?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Pause a channel after Telegram rejects posting, cancel its unsent
+    /// deliveries, and enqueue exactly one alert for the incident.
+    pub async fn mark_channel_unavailable(
+        &self,
+        channel_chat_id: i64,
+        error_kind: &str,
+        now: DateTime<Utc>,
+        alert_admin_chat_ids: &[i64],
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let channel: Option<(String, bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT title, enabled, permission_ok
+            FROM channels
+            WHERE telegram_chat_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(channel_chat_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("locking channel for unavailable transition")?;
+        let Some((title, was_enabled, was_permitted)) = channel else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE channels
+            SET enabled = FALSE,
+                permission_ok = FALSE,
+                last_error_kind = $2,
+                last_error_at = $3,
+                updated_at = $3
+            WHERE telegram_chat_id = $1
+            "#,
+        )
+        .bind(channel_chat_id)
+        .bind(error_kind)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .context("marking channel unavailable")?;
+
+        sqlx::query(
+            r#"
+            UPDATE deliveries
+            SET status = 'canceled',
+                locked_until = NULL,
+                last_error_kind = 'channel_unavailable',
+                last_error_at = $2
+            WHERE destination_kind = 'channel'
+              AND destination_chat_id = $1
+              AND status = 'pending'
+            "#,
+        )
+        .bind(channel_chat_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .context("canceling pending channel deliveries")?;
+
+        if was_enabled || was_permitted {
+            let message = format!(
+                "频道发布不可用\n频道：{title}（{channel_chat_id}）\n错误：{error_kind}\n\n该频道已暂停，尚未发送的频道通知已取消。请确认 Bot 仍是频道管理员且有发帖权限，然后由管理员发送 /admin enable_channel {channel_chat_id} 恢复。"
+            );
+            insert_admin_alerts_tx(
+                &mut tx,
+                alert_admin_chat_ids,
+                "channel_unavailable",
+                None,
+                &message,
+                now,
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn enqueue_admin_alert(
+        &self,
+        recipient_chat_ids: &[i64],
+        kind: &str,
+        dedupe_key: Option<&str>,
+        message: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let inserted =
+            insert_admin_alerts_tx(&mut tx, recipient_chat_ids, kind, dedupe_key, message, now)
+                .await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    /// Dead-delivery alerts are aggregated per error class and destination
+    /// kind in five-minute buckets to avoid an alert storm during an outage.
+    pub async fn enqueue_dead_delivery_alert(
+        &self,
+        job: &DeliveryJob,
+        error_kind: &str,
+        alert_admin_chat_ids: &[i64],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        if alert_admin_chat_ids.is_empty() {
+            return Ok(0);
+        }
+        let bucket = now.timestamp().div_euclid(300);
+        let dedupe_key = format!("dead:{}:{}:{bucket}", job.destination_kind, error_kind);
+        let destination = if job.destination_kind == "channel" {
+            "频道"
+        } else {
+            "私聊"
+        };
+        let message = format!(
+            "投递进入死信\n类型：{destination}\n错误：{error_kind}\n商品：{} / {}\n目的地：{}\n投递 ID：{}\n事件 ID：{}\n\n同一类型和错误在 5 分钟内只会提醒一次。使用 /admin queue 查看队列统计。",
+            job.merchant_name, job.offer_name, job.chat_id, job.delivery_id, job.event_id
+        );
+        let mut tx = self.pool.begin().await?;
+        let inserted = insert_admin_alerts_tx(
+            &mut tx,
+            alert_admin_chat_ids,
+            "delivery_dead",
+            Some(&dedupe_key),
+            &message,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    pub async fn claim_due_admin_alert(
+        &self,
+        now: DateTime<Utc>,
+        lease_seconds: u64,
+    ) -> Result<Option<AdminAlertJob>> {
+        sqlx::query_as::<_, AdminAlertJob>(
+            r#"
+            WITH candidate AS (
+                SELECT a.id
+                FROM admin_alerts a
+                WHERE (
+                    a.status = 'pending' AND a.next_attempt_at <= $1
+                ) OR (
+                    a.status = 'sending'
+                    AND a.locked_until IS NOT NULL
+                    AND a.locked_until <= $1
+                )
+                ORDER BY a.next_attempt_at ASC, a.id ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE admin_alerts a
+            SET status = 'sending',
+                locked_until = $1 + make_interval(secs => $2::double precision)
+            FROM candidate c
+            WHERE a.id = c.id
+            RETURNING
+                a.id AS alert_id,
+                a.recipient_chat_id,
+                a.message,
+                a.attempts
+            "#,
+        )
+        .bind(now)
+        .bind(lease_seconds as f64)
+        .fetch_optional(&self.pool)
+        .await
+        .context("claiming due administrator alert")
+    }
+
+    pub async fn mark_admin_alert_sent(
+        &self,
+        alert_id: i64,
+        telegram_message_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE admin_alerts
+            SET status = 'sent',
+                attempts = attempts + 1,
+                locked_until = NULL,
+                sent_at = $2,
+                telegram_message_id = $3,
+                last_error_kind = NULL,
+                last_error_at = NULL
+            WHERE id = $1
+            "#,
+        )
+        .bind(alert_id)
+        .bind(now)
+        .bind(telegram_message_id)
+        .execute(&self.pool)
+        .await
+        .context("marking administrator alert sent")?;
+        Ok(())
+    }
+
+    pub async fn mark_admin_alert_retry(
+        &self,
+        alert_id: i64,
+        error_kind: &str,
+        next_attempt_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE admin_alerts
+            SET status = 'pending',
+                attempts = attempts + 1,
+                next_attempt_at = $2,
+                locked_until = NULL,
+                last_error_kind = $3,
+                last_error_at = $4
+            WHERE id = $1
+            "#,
+        )
+        .bind(alert_id)
+        .bind(next_attempt_at)
+        .bind(error_kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("scheduling administrator alert retry")?;
+        Ok(())
+    }
+
+    pub async fn mark_admin_alert_dead(
+        &self,
+        alert_id: i64,
+        error_kind: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE admin_alerts
+            SET status = 'dead',
+                attempts = attempts + 1,
+                locked_until = NULL,
+                last_error_kind = $2,
+                last_error_at = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(alert_id)
+        .bind(error_kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .context("marking administrator alert dead")?;
         Ok(())
     }
 }

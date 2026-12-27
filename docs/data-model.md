@@ -1,8 +1,8 @@
 # 数据模型
 
-> 状态：基线。本文是逻辑模型与必须保持的数据约束，不规定最终 SQL 列名、枚举实现或 ID 生成方式。
+> 状态：基线，M1 + M2 已落地。本文是逻辑模型与必须保持的数据约束，不规定最终 SQL 列名、枚举实现或 ID 生成方式。
 
-> M1 落地说明（2026-12-27）：当前迁移只物化了用户私信目的地、用户订阅的三类目标外键和 `user_dm` 投递；`channels` 表及频道订阅/频道投递属于 M2。M1 中用户身份与私信目的地通过 `users` 和 `subscriptions.user_id` 关联，逻辑语义与本文一致。M2 引入频道时必须保持同一事件对同一目的地唯一、发送前复核和退订取消语义。
+> 落地说明（M2，2026-12-27）：用户私信订阅存于 `subscriptions`（`user_id` 加三类目标外键）；频道订阅存于 `channel_subscriptions`（`channel_chat_id` 加三类目标外键）；两者共同实现第 2.7 节的逻辑订阅模型。`deliveries.destination_kind` 为 `user_dm` 或 `channel`。管理员告警存于 `admin_alerts`，与订阅者投递分开但共用发送限速器；详见第 2.10 节。
 
 ## 1. 建模原则
 
@@ -119,14 +119,16 @@
 | telegram_chat_id | 主键，Telegram 频道 Chat ID |
 | title | 显示名称 |
 | enabled | 是否允许发布 |
-| last_verified_at | 最近一次确认 Bot 仍有发帖权限的时间 |
-| created_at | UTC 时间 |
+| permission_ok | 最近一次确认 Bot 是否具备发帖权限 |
+| last_verified_at | 最近一次通过 Telegram 验证频道与权限的时间 |
+| last_error_kind / last_error_at | 最近一次频道不可发布错误 |
+| created_at / updated_at | UTC 时间 |
 
-系统不保存频道订阅者名单。频道关注者在 Telegram 内加入或退出，成员关系由 Telegram 管理。频道绑定失效必须可诊断，不让事件静默消失。
+频道必须先通过 Telegram 验证频道类型和 Bot 发帖权限才会被管理员绑定写入。系统不保存频道订阅者名单。频道关注者在 Telegram 内加入或退出，成员关系由 Telegram 管理。发布失败时频道进入暂停（`enabled=false`、`permission_ok=false`），取消待发送频道投递并产生管理员告警；修复权限后需重新验证并启用，已取消的历史补货不会补发。
 
 ### 2.7 订阅 `subscriptions`
 
-订阅表达“这个目的地希望收到哪些目标的补货事件”：
+订阅表达“这个目的地希望收到哪些目标的补货事件”。M2 中私信订阅和频道订阅分别存于 `subscriptions` 与 `channel_subscriptions`，但逻辑语义一致：
 
 | 字段 | 含义与约束 |
 |---|---|
@@ -191,6 +193,29 @@
 - Bot API 没有端到端幂等键，因此“Telegram 已接受但本地尚未提交成功状态”时崩溃可能导致重复发送；数据约束只保证不产生两条逻辑投递，不能保证物理上的严格恰好一次。
 - 已用目的地退订/删除后，投递历史按保留策略脱敏或删除。
 
+### 2.10 管理员告警 `admin_alerts`
+
+管理员告警是一次面向运维管理员的独立通知，不是补货事件，也不属于订阅者投递：
+
+| 字段 | 含义与约束 |
+|---|---|
+| id | 内部标识 |
+| recipient_chat_id | 管理员私聊 Chat ID，来自部署配置的 `TGMO_ADMIN_IDS` |
+| kind | `source_failure`、`source_degraded`、`channel_unavailable`、`delivery_dead` 等 |
+| dedupe_key | 可选的聚合键；投递死信按目的地类型、错误类型和 5 分钟时间桶聚合 |
+| message | 已渲染为纯文本的告警正文；发送时作为 HTML 转义 |
+| status | `pending`、`sending`、`sent`、`canceled`、`dead` |
+| attempts / next_attempt_at / locked_until | 重试、退避与进程崩溃恢复租约，语义同投递 |
+| telegram_message_id / sent_at / last_error_kind / last_error_at | 发送与诊断信息 |
+
+约束：
+
+- 告警只发给配置中、已注册且可达的管理员私聊；管理员必须先主动私聊 Bot。未注册或不可达的管理员不会被入队；`/delete_me` 会删除该 Chat 的待发送/历史管理员告警并阻止后续入队。
+- 告警发送失败进入 `dead`，不会递归产生新的管理员告警。
+- 告警和订阅者投递共用同一个单实例发送器及全局/单聊限速；在 Worker 循环中优先处理告警。
+- 数据源连续失败阈值、解析降级进入/退出、频道失权和投递死信都有告警去重或聚合规则，避免每个轮询周期重复提醒。
+- 频道不可发布的当前投递记录为 dead，其余待发送频道投递被取消；这类失败由 `channel_unavailable` 告警覆盖，避免重复死信告警。
+
 ## 3. 目的地与身份
 
 - **用户私聊目的地**由用户的 `dm_chat_id` 标识。必须确认该用户已主动与 Bot 对话；Bot 不能向未启动它的用户发私信。
@@ -239,6 +264,7 @@ out_of_stock
 
 - 订阅、启用状态和未发送投递必须保留到处理完成或取消。
 - 已发送投递、管理员审计和数据源运行历史的保留期可配置，但必须在部署文档中说明。
+- M2 的 `tgmo prune` 按 `TGMO_RETENTION_DAYS` 删除终态的旧投递、旧管理员告警和旧管理员审计；pending/sending 投递与告警、用户、订阅、频道、商品、库存状态和事件不会被该命令删除。
 - 用户请求删除资料时：删除或匿名化用户身份，删除/停用其私聊订阅，取消未发送投递，并按保留策略清理或脱敏历史投递。
 - 频道 Chat ID 不是个人身份，但频道内容、标题和管理审计同样不应无限期未经考虑地保存。
 - 原始完整响应默认不长期保存。固定测试夹具必须来自脱敏后的样例，不能包含生产 Cookie、Token 或真实用户数据。

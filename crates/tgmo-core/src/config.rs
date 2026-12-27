@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow};
 pub struct Config {
     pub database_url: String,
     pub admin_user_ids: HashSet<i64>,
+    pub retention_days: u64,
     pub fetch: FetchConfig,
     pub notifier: NotifierConfig,
     pub worker: WorkerConfig,
@@ -43,6 +44,9 @@ pub struct NotifierConfig {
 pub struct WorkerConfig {
     pub source_lease_seconds: u64,
     pub idle_poll_ms: u64,
+    /// Alert administrators after this many consecutive source failures. Zero
+    /// disables source failure alerts.
+    pub source_failure_alert_threshold: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +94,7 @@ impl Default for WorkerConfig {
         Self {
             source_lease_seconds: 300,
             idle_poll_ms: 1_000,
+            source_failure_alert_threshold: 3,
         }
     }
 }
@@ -118,6 +123,10 @@ impl Config {
         }
 
         let admin_user_ids = parse_admin_ids(&env::var("TGMO_ADMIN_IDS").unwrap_or_default())?;
+        let retention_days = env_parse("TGMO_RETENTION_DAYS", 90)?;
+        if !(1..=36_500).contains(&retention_days) {
+            return Err(anyhow!("TGMO_RETENTION_DAYS must be between 1 and 36500"));
+        }
 
         let defaults = FetchConfig::default();
         let fetch = FetchConfig {
@@ -170,6 +179,10 @@ impl Config {
                 worker_defaults.source_lease_seconds,
             )?,
             idle_poll_ms: env_parse("TGMO_WORKER_IDLE_MS", worker_defaults.idle_poll_ms)?,
+            source_failure_alert_threshold: env_parse(
+                "TGMO_SOURCE_FAILURE_ALERT_THRESHOLD",
+                worker_defaults.source_failure_alert_threshold,
+            )?,
         };
 
         let source_defaults = SourceDefaults {
@@ -193,6 +206,7 @@ impl Config {
         Ok(Self {
             database_url,
             admin_user_ids,
+            retention_days,
             fetch,
             notifier,
             worker,
@@ -206,6 +220,7 @@ impl Config {
         Self {
             database_url: database_url.into(),
             admin_user_ids: HashSet::new(),
+            retention_days: 90,
             fetch: FetchConfig::default(),
             notifier: NotifierConfig::default(),
             worker: WorkerConfig::default(),

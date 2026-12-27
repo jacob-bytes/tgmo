@@ -152,6 +152,7 @@ fn monitor(pool: &PgPool, config: &Config, fetcher: Arc<FakeFetcher>) -> Monitor
         fetcher,
         AdapterRegistry::builtin(),
         config.worker.clone(),
+        vec![ADMIN_ID],
     )
 }
 
@@ -655,4 +656,188 @@ async fn non_authoritative_source_cannot_change_inventory_state_or_duplicate_eve
             .unwrap(),
         1
     );
+}
+
+#[sqlx::test]
+async fn source_failure_alert_fires_once_when_threshold_is_reached(pool: PgPool) {
+    let mut config = test_config();
+    config.worker.source_failure_alert_threshold = 2;
+    let t0 = now();
+    let (_, _, source_id) = add_merchant(&pool, &config, t0).await;
+    Store::new(pool.clone())
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::NetworkError,
+        FakeReply::Blocked,
+        FakeReply::NetworkError,
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+
+    assert_eq!(
+        monitor.process_one(t0).await.unwrap(),
+        ProcessOutcome::Failed {
+            source_id,
+            error_kind: "request_failed",
+            health: "degraded",
+        }
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_alerts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    assert_eq!(
+        monitor
+            .process_one(t0 + Duration::seconds(61))
+            .await
+            .unwrap(),
+        ProcessOutcome::Failed {
+            source_id,
+            error_kind: "access_blocked",
+            health: "blocked",
+        }
+    );
+    let alert: (String, String, String, i64) = sqlx::query_as(
+        "SELECT kind, status, message, recipient_chat_id FROM admin_alerts ORDER BY id LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(alert.0, "source_failure");
+    assert_eq!(alert.1, "pending");
+    assert!(alert.2.contains("数据源连续失败"));
+    assert!(alert.2.contains("连续失败：2 次"));
+    assert_eq!(alert.3, ADMIN_ID);
+
+    // Further failures in the same streak do not repeat the alert.
+    monitor
+        .process_one(t0 + Duration::seconds(200))
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_alerts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let failures: i32 =
+        sqlx::query_scalar("SELECT consecutive_failures FROM sources WHERE id = $1")
+            .bind(source_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(failures, 3);
+}
+
+#[sqlx::test]
+async fn blocked_source_alerts_immediately_without_waiting_for_threshold(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (_, _, source_id) = add_merchant(&pool, &config, t0).await;
+    Store::new(pool.clone())
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    let fetcher = FakeFetcher::new(vec![FakeReply::Blocked, FakeReply::Blocked]);
+    let monitor = monitor(&pool, &config, fetcher);
+
+    assert_eq!(
+        monitor.process_one(t0).await.unwrap(),
+        ProcessOutcome::Failed {
+            source_id,
+            error_kind: "access_blocked",
+            health: "blocked",
+        }
+    );
+    monitor
+        .process_one(t0 + Duration::seconds(61))
+        .await
+        .unwrap();
+    let alerts: Vec<(String, i64)> =
+        sqlx::query_as("SELECT kind, recipient_chat_id FROM admin_alerts ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(alerts, vec![("source_failure".to_owned(), ADMIN_ID)]);
+    let failures: i32 =
+        sqlx::query_scalar("SELECT consecutive_failures FROM sources WHERE id = $1")
+            .bind(source_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(failures, 2, "default alert threshold is 3");
+}
+
+#[sqlx::test]
+async fn parse_degradation_alert_fires_once_per_episode(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (_, _, _) = add_merchant(&pool, &config, t0).await;
+    Store::new(pool.clone())
+        .ensure_user(ADMIN_ID, ADMIN_ID, None, None, t0)
+        .await
+        .unwrap();
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page(&[("9001", "VPS One", Some(0))])),
+        FakeReply::Page(page(&[("9001", "VPS One", None)])),
+        FakeReply::Page(page(&[("9001", "VPS One", None)])),
+        FakeReply::Page(page(&[("9001", "VPS One", Some(0))])),
+        FakeReply::Page(page(&[("9001", "VPS One", None)])),
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+
+    monitor.process_one(t0).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_alerts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    for at_seconds in [61, 122] {
+        monitor
+            .process_one(t0 + Duration::seconds(at_seconds))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_alerts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    monitor
+        .process_one(t0 + Duration::seconds(183))
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_alerts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    monitor
+        .process_one(t0 + Duration::seconds(244))
+        .await
+        .unwrap();
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM admin_alerts ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds, vec!["source_degraded", "source_degraded"]);
+    let message: String =
+        sqlx::query_scalar("SELECT message FROM admin_alerts ORDER BY id LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(message.contains("数据源解析不完整"));
+    assert!(message.contains("unknown_stock"));
 }

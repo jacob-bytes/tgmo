@@ -1,8 +1,10 @@
 mod bot;
 mod sender;
+mod verifier;
 mod worker;
 
 use anyhow::Context;
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use sqlx::postgres::PgPoolOptions;
 use tgmo_core::{accounts::AccountsService, config::Config, store::Store};
@@ -27,6 +29,8 @@ enum Command {
     Bot,
     /// Run the shared monitor and private-message delivery process.
     Worker,
+    /// Remove terminal delivery/alert/audit rows older than TGMO_RETENTION_DAYS.
+    Prune,
 }
 
 #[tokio::main]
@@ -57,6 +61,18 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Worker => {
             worker::run(store, config).await?;
+        }
+        Command::Prune => {
+            let report = store
+                .prune_terminal_records(Utc::now(), config.retention_days)
+                .await?;
+            tracing::info!(
+                cutoff = %report.cutoff,
+                deliveries_deleted = report.deliveries_deleted,
+                admin_alerts_deleted = report.admin_alerts_deleted,
+                admin_audit_deleted = report.admin_audit_deleted,
+                "retention prune complete"
+            );
         }
     }
     Ok(())
