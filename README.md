@@ -34,20 +34,116 @@ curl -fsSL https://github.com/jacob-bytes/tgmo/releases/latest/download/install.
 sudo bash /tmp/tgmo-install.sh
 ```
 
-首次运行且 `/etc/tgmo/tgmo.env` 不存在时，脚本会询问 Bot Token、管理员 ID 和 `DATABASE_URL`，写入 `0600` 的 env 文件，然后创建服务用户、安装 systemd 单元、执行迁移并启动 Bot 与 Worker。已有 env 文件不会被覆盖，但会收紧为 `root:root` + `0600`。
+脚本会下载并校验发布包，创建 `tgmo` 系统用户，安装二进制和 systemd 单元，执行数据库迁移，并启动 `tgmo-bot.service` 与 `tgmo-worker.service`。首次运行且 `/etc/tgmo/tgmo.env` 不存在时，脚本会询问：
 
-可选参数：
+- **Telegram Bot Token**：从 BotFather 获取的完整 Token，输入时不回显。
+- **管理员数字 Telegram 用户 ID**：逗号分隔的数字 ID 列表，可以留空；留空时 Bot 的 `/admin` 命令和频道管理不可用。用户名（`@name`）不能用于管理员配置。
+- **PostgreSQL `DATABASE_URL`**：`postgres://` 或 `postgresql://` 连接串，输入时不回显。
+
+配置写入 `/etc/tgmo/tgmo.env`（`root:root`、`0600`）。已有 env 文件不会被覆盖；如果它的所有者或权限更宽松，安装器会收紧权限。重复运行脚本会保留已启用的 Web 和清理定时器状态。
+
+### 安装参数
+
+| 参数 | 作用 | 默认行为 |
+|---|---|---|
+| 无参数 | 下载并校验最新普通 release，安装/升级 Bot 与 Worker | 必须提供 Postgres、Token 和 env 配置；迁移成功后启动核心服务 |
+| `--with-web` | 额外启用并启动 `tgmo-web.service`，提供 Mini App 页面和 API | 默认不启用；需要另行配置 HTTPS 反向代理和 BotFather |
+| `--with-prune` | 额外启用并启动 `tgmo-prune.timer`，每天按保留期清理终态历史 | 默认不启用 |
+| `--version <tag>` | 安装指定发布版本，例如 `v0.1.1`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
+| `-h`、`--help` | 显示安装器帮助并退出 | 不修改系统 |
+
+例如，同时启用 Mini App 和每日清理：
 
 ```bash
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
+```
+
+指定版本安装或重装：
+
+```bash
 sudo bash /tmp/tgmo-install.sh --version v0.1.1
 ```
 
-- `--with-web`：启用 Mini App Web 服务；还需要 HTTPS 反向代理和 BotFather 配置。
-- `--with-prune`：启用每日保留期清理定时器。
-- `--version <tag>`：安装指定 release，默认使用最新普通 release。
+### 关于 `--with-web`：Mini App 页面在哪里？
+
+Mini App 的 HTML、JavaScript 和 CSS 位于仓库的 [crates/tgmo/web/](crates/tgmo/web/)，在编译时通过 `include_str!` **嵌入到 `tgmo` 二进制中**。所以：
+
+- 发布包和本机不需要另外安装前端文件，也没有 Node 构建步骤或独立的静态站点目录。
+- 同一个 `tgmo` 二进制除了 `bot`、`worker`、`migrate`、`prune`，还提供 `web` 子命令。
+- `--with-web` 只做一件事：安装器启用并启动 `tgmo-web.service`，由系统运行 `/usr/local/bin/tgmo web`。
+- `tgmo web` 默认监听 `127.0.0.1:8080`（可用 `TGMO_WEB_BIND` 修改）。它**不会**自动配置公网 HTTPS、证书或反向代理。
+- 要在 Telegram 中打开，还需要按 [M3 运行说明](docs/operations-m3.md) 配置 HTTPS 反向代理，并在 BotFather 中设置 Mini App/菜单按钮的 URL。
+
+因此，`--with-web` 不是“自动生成一个可访问的网站”，而是“启用发布二进制中已经内置的 Mini App 服务”。Web 进程只读取 PostgreSQL 中的目录和订阅，并校验 Telegram `initData`；它不抓取商家页面，也不代替 Bot/Worker 发送通知。
 
 离线包、手工安装、升级与排错见 [M1 运行说明](docs/operations-m1.md#4-用二进制和-systemd-部署)。
+
+## Telegram Bot 与频道配置
+
+安装器只负责在服务器上安装和启动程序；创建 Bot、让 Bot 有权限在频道发帖，需要在 Telegram 中完成。
+
+### 1. 用 BotFather 创建 Bot
+
+1. 在 Telegram 中打开官方账号 `@BotFather`（注意核对官方账号，不要把 Token 发给其他账号）。
+2. 发送 `/newbot`，按提示设置 Bot 的显示名称和用户名。用户名必须唯一，并以 `bot` 结尾。
+3. 创建成功后，BotFather 会返回类似 `123456789:AA...` 的 Token。这个值就是安装时要求的 `TELEGRAM_BOT_TOKEN`。
+4. 可选：用 `/setdescription` 设置说明、用 `/setuserpic` 设置头像，用 `/setcommands` 给用户展示常用命令，例如：
+
+   ```text
+   start - 开始使用
+   browse - 浏览商家和商品
+   subscriptions - 管理订阅
+   help - 查看帮助
+   ```
+
+5. 用有管理权限的 Telegram 账号私聊这个新 Bot，发送 `/start`。只有发送过 `/start` 的账号才会注册为 TGMO 用户；管理员还需要在 `TGMO_ADMIN_IDS` 中配置，才能使用 `/admin` 命令。
+
+Bot Token 等同于 Bot 的控制密码：不要提交到 Git、不要截图，也不要发给第三方 Bot。若 Token 泄露，在 BotFather 中用 `/revoke` 重置，然后更新 `/etc/tgmo/tgmo.env` 并重启 `tgmo-bot`、`tgmo-worker`，以及启用了 Mini App 时的 `tgmo-web`。`tgmo-web` 也使用同一个 Token 校验 `initData`。
+
+### 2. 配置管理员数字 ID
+
+TGMO 只接受**数字 Telegram 用户 ID**，不接受 `@username`。请用可信方式取得自己的数字 ID；若使用第三方 ID 查询 Bot，请了解其隐私政策，并且绝不要把 TGMO 的 Bot Token 发给它。
+
+把多个管理员 ID 用英文逗号分隔，写入 `TGMO_ADMIN_IDS`，例如：
+
+```text
+TGMO_ADMIN_IDS=123456789,987654321
+```
+
+安装器首次运行时会询问该值，也可以手工编辑 `/etc/tgmo/tgmo.env` 后重启服务。管理员账号必须先私聊 Bot 发送 `/start`；配置在 `TGMO_ADMIN_IDS` 中但未 `/start` 的账号不会收到管理员告警，也无法使用管理员命令。
+
+### 3. 把 Bot 拉入频道并设为管理员
+
+1. 在 Telegram 中创建频道（或使用已有频道）。频道是通知目的地，不是管理员控制台；`/admin` 命令只在私聊中处理。
+2. 进入频道的 **Administrators / 管理员** 设置，选择 **Add Admin / 添加管理员**，搜索并选择刚刚创建的 Bot。
+3. 至少开启 **Post messages / 发布消息** 权限。仅把 Bot 加为普通成员，或只授予其他权限而没有发帖权限，TGMO 都无法把通知发布到频道。
+4. 用管理员账号私聊 Bot 发送 `/start`，然后绑定频道。绑定前 TGMO 会通过 Telegram 验证目标确实是频道且 Bot 有发帖权限；验证失败不会写入绑定。
+
+频道数字 Chat ID 通常是 `-100` 开头的负数，不是频道 `@username`，也不是邀请链接。可以用你信任的 Telegram 客户端或 API 查询：
+
+- 公开频道带有 `@username` 时，可在服务器上用 Telegram Bot API 的 `getChat` 查询：`chat_id` 传入 `@频道用户名`，读取返回 JSON 中的 `id`。不要把包含 Token 的完整请求 URL 写入命令历史、聊天或日志。
+- 私有频道没有公开用户名，需要通过可信的 Telegram 客户端、API 或查询工具取得数字 ID；如果使用第三方查询 Bot，请只转发非敏感信息。
+
+绑定命令示例：
+
+```text
+/admin merchants
+/admin sources
+/admin bind_channel -1001234567890 merchant 1
+/admin channels
+```
+
+其中 `merchant 1` 表示绑定 ID 为 1 的商家；也可以绑定 `category <数据源ID>` 或 `offer <商品ID>`。一个频道可以绑定多个目标，但同一补货事件对同一频道只发布一次。绑定后可用 `/admin unbind <绑定ID>` 解除绑定。
+
+如果 Bot 之后失去频道发帖权限，TGMO 会暂停该频道、取消尚未发送的频道投递并告警。修复 Telegram 中的管理员权限后，由管理员私聊 Bot 执行：
+
+```text
+/admin enable_channel -1001234567890
+```
+
+Bot 重新通过验证后才会恢复发布。频道成员由 Telegram 管理，TGMO 不保存频道订阅者名单。
+
+如果启用了 `--with-web`，Mini App 的 BotFather 配置（`/newapp`、菜单按钮等）见 [M3 运行说明](docs/operations-m3.md#5-botfather-配置)。
 
 ## 开发与测试
 
