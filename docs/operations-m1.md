@@ -17,6 +17,7 @@
 - 发送前过期判断；同一商品的较新补货会取代同一目的地尚未发送的旧补货。
 - 管理诊断：`/admin merchants`、`/admin sources`、`/admin queue`。
 - systemd 部署单元（[deploy/systemd](../deploy/systemd/)）、环境变量样例和 CI 配置。
+- GitHub Release 发布工作流与 `install.sh` systemd 安装脚本。
 
 真实站点方面，已用公开的 BOIL 台湾住宅 VPS 列表页做过一次本地 live smoke test，适配器能解析出多个商品；该测试被标记为 ignored，不会让 CI 依赖真实站点。
 
@@ -38,13 +39,59 @@
 - 一个从 @BotFather 获取的 Telegram Bot Token。
 - 运营者自己的 Telegram 数字用户 ID。用户名会变化，不能用于管理员鉴权。
 - 带 systemd 的 Linux 主机；安装部署账号需要 root/sudo 权限。
+- 预构建发布包支持 `x86_64` 和 `aarch64`；其他架构需要从源码构建。使用一键安装需要能访问 GitHub；离线安装需先取得 release tarball。
 - 构建二进制时使用 Rust 1.85 或更新版本（本仓库使用 Rust 2024 edition）；也可以在构建机生成同架构二进制后复制到目标主机。
 
 ## 4. 用二进制和 systemd 部署
 
-当前仓库不提供容器部署。以下示例假设二进制安装到 `/usr/local/bin/tgmo`、配置位于 `/etc/tgmo/tgmo.env`、服务用户为 `tgmo`；systemd 单元位于 [deploy/systemd](../deploy/systemd/)。如果你的路径或用户名不同，需要同步修改单元文件和配置路径。
+当前仓库不提供容器部署。可以使用 4.1 的一键安装脚本，或从 4.2 开始手工安装。以下示例假设二进制安装到 `/usr/local/bin/tgmo`、配置位于 `/etc/tgmo/tgmo.env`、服务用户为 `tgmo`；systemd 单元位于 [deploy/systemd](../deploy/systemd/)。如果你的路径或用户名不同，需要同步修改单元文件和配置路径。
 
-### 4.1 构建与安装二进制
+### 4.1 一键安装（推荐）
+
+发布包由 GitHub Actions 在 Ubuntu 22.04 runner 上构建，支持 Linux `x86_64` 和 `aarch64`，需要 glibc 2.35 或更新版本。目标机需要 Linux + systemd、可连接的 PostgreSQL（准备示例见 4.3）以及可访问 GitHub。脚本不会安装 PostgreSQL。
+
+下载并检查脚本后执行：
+
+```bash
+curl -fsSL https://github.com/jacob-bytes/tgmo/releases/latest/download/install.sh -o /tmp/tgmo-install.sh
+# 先检查 /tmp/tgmo-install.sh 的内容
+sudo bash /tmp/tgmo-install.sh
+```
+
+脚本会下载并校验 `SHA256SUMS`，创建 `tgmo` 用户，安装二进制和 systemd 单元。首次运行且 `/etc/tgmo/tgmo.env` 不存在时，它会从终端读取 Bot Token、至少一个管理员数字 Telegram 用户 ID 和 `DATABASE_URL`，写入权限为 `0600` 的 env 文件；已有 env 文件不会被覆盖。随后脚本停止已有 TGMO 服务，安装新二进制、重启迁移服务，并在迁移成功后启动 Bot 与 Worker。
+
+可选参数：
+
+```bash
+sudo bash /tmp/tgmo-install.sh --with-web --with-prune
+sudo bash /tmp/tgmo-install.sh --version v0.1.0   # 替换为实际 tag
+```
+
+- `--with-web`：启用 `tgmo-web.service`。还需要 HTTPS 反向代理和 BotFather 配置，见 [operations-m3.md](operations-m3.md)。
+- `--with-prune`：启用每天运行的 `tgmo-prune.timer`。
+- `--version <tag>`：安装指定 release；默认使用 GitHub 的最新普通 release，预发布 tag 需要显式指定。
+- 重复运行脚本可作为升级流程；它会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。没有终端且 env 文件不存在时，脚本在修改系统前退出。
+
+离线或先校验再安装：
+
+```bash
+curl -fsSLO https://github.com/jacob-bytes/tgmo/releases/latest/download/tgmo-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/jacob-bytes/tgmo/releases/latest/download/SHA256SUMS
+grep 'tgmo-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf tgmo-linux-x86_64.tar.gz
+sudo bash tgmo-linux-x86_64/install.sh
+```
+
+`aarch64` 机器替换为 `tgmo-linux-aarch64.tar.gz`。解压包内的 `install.sh` 使用本地二进制和 systemd 单元，不再联网下载。发布与版本流程见 [release-process.md](release-process.md)。
+
+安装后检查：
+
+```bash
+sudo systemctl status tgmo-migrate.service tgmo-bot.service tgmo-worker.service
+sudo journalctl -u tgmo-worker.service -f
+```
+
+### 4.2 手动构建二进制
 
 在目标主机或同架构构建机执行（需要 Rust 1.85 或更新版本）：
 
@@ -54,7 +101,7 @@ cargo build --locked --release -p tgmo
 
 产物为 `target/release/tgmo`。如果构建机架构或系统库与目标主机不同，应使用兼容的构建环境；不要在不匹配的 glibc 版本上直接复制可执行文件。
 
-### 4.2 准备 PostgreSQL
+### 4.3 准备 PostgreSQL
 
 PostgreSQL 不由 tgmo 安装或管理，可以使用本机服务或外部数据库。下面只是示例，请按发行版、认证方式和实际账号调整：
 
@@ -72,7 +119,7 @@ DATABASE_URL=postgres://tgmo:change-me-please@127.0.0.1:5432/tgmo
 
 数据库账号需要能连接目标库并执行迁移；不需要数据库超级用户。
 
-### 4.3 安装服务用户和配置
+### 4.4 安装服务用户和配置
 
 ```bash
 sudo useradd --system --user-group --home-dir /var/lib/tgmo \
@@ -83,11 +130,11 @@ sudo install -m 0600 .env.example /etc/tgmo/tgmo.env
 sudoedit /etc/tgmo/tgmo.env
 ```
 
-至少替换 `TELEGRAM_BOT_TOKEN`、`TGMO_ADMIN_IDS` 和 `DATABASE_URL`。`/etc/tgmo/tgmo.env` 由 systemd 以 root 读取后注入进程，建议保持 `root:root` 和 `0600`；不要把它放进仓库或允许普通用户读取。`EnvironmentFile` 只接受 `KEY=value` 赋值，不要写 `export`，也不要依赖 shell 的变量展开或命令替换。
+至少替换 `TELEGRAM_BOT_TOKEN`、`TGMO_ADMIN_IDS` 和 `DATABASE_URL`。`.env.example` 中的管理员 ID 故意使用非数字占位符，不替换会让配置解析失败，而不会把示例 ID 当成真实管理员。`/etc/tgmo/tgmo.env` 由 systemd 以 root 读取后注入进程，建议保持 `root:root` 和 `0600`；不要把它放进仓库或允许普通用户读取。`EnvironmentFile` 只接受 `KEY=value` 赋值，不要写 `export`，也不要依赖 shell 的变量展开或命令替换。
 
 `/var/lib/tgmo` 由单元里的 `StateDirectory=tgmo` 自动创建并归 `tgmo` 所有，不需要手工存放配置。
 
-### 4.4 安装并启动 systemd 单元
+### 4.5 安装并启动 systemd 单元
 
 ```bash
 sudo install -m 0644 deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
@@ -120,7 +167,7 @@ M1 只需要一个 `tgmo-bot` 和一个 `tgmo-worker`。不要在 systemd 之外
 
 `tgmo-web.service`（Mini App）和 `tgmo-prune.timer`（定期清理）也已随单元文件安装，但上面的命令不会启用它们；使用方式分别见 [operations-m3.md](operations-m3.md) 和 [operations-m2.md](operations-m2.md#31-数据保留与定期清理)。单元启用了只读系统文件、私有临时目录等基本隔离；如某个组件需要额外可写路径，应通过 systemd drop-in 调整，而不是取消用户隔离。
 
-仓库的自动化测试只覆盖 Rust 逻辑，不会安装或启动这些 systemd 单元；首次部署应在目标 Linux 主机上执行本节的状态、日志和可选 `systemd-analyze verify` 检查。
+自动化测试和 CI 只覆盖 Rust 逻辑与安装脚本的语法/帮助入口检查，不会安装或启动这些 systemd 单元，也不会执行 release 下载安装流程；首次部署应在目标 Linux 主机上执行本节的状态、日志和可选 `systemd-analyze verify` 检查。
 
 ## 5. 用 Cargo 本地运行
 
@@ -230,6 +277,8 @@ cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
 ```
 
 真实 Telegram 联调需要自己的 Token；自动化测试不记录或使用真实 Token。
+
+CI 还会执行 `bash -n install.sh` 和 `./install.sh --help`，检查安装脚本的语法和帮助入口；systemd 单元、Release 下载安装流程和真实 Telegram 联调不在 CI 中执行。
 
 ## 10. 数据、隐私与安全
 

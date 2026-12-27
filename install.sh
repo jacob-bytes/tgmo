@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# TGMO installer for Linux hosts managed by systemd.
+set -euo pipefail
+
+REPO="${TGMO_REPO:-jacob-bytes/tgmo}"
+INSTALL_BIN="/usr/local/bin/tgmo"
+CONF_DIR="/etc/tgmo"
+ENV_FILE="${CONF_DIR}/tgmo.env"
+UNIT_DIR="/etc/systemd/system"
+SERVICE_USER="tgmo"
+SERVICE_GROUP="tgmo"
+
+WITH_WEB=0
+WITH_PRUNE=0
+VERSION=""
+WORK_DIR=""
+STAGED_ENV=""
+PKG_DIR=""
+PKG_VERSION=""
+NEW_BIN=""
+
+usage() {
+    cat <<'EOF'
+TGMO one-click installer for Linux + systemd
+
+Usage:
+  install.sh [options]
+  sudo bash install.sh [options]
+
+Options:
+  --version <tag>  Install a specific GitHub release tag; default is latest.
+  --with-web       Enable and start the optional Mini App web service.
+  --with-prune     Enable and start the daily retention prune timer.
+  -h, --help       Show this help.
+
+The installer downloads the selected release unless it is run from an
+extracted release package. It verifies SHA256SUMS, creates the tgmo service
+user, installs the binary and systemd units, asks for required settings when
+/etc/tgmo/tgmo.env does not exist, runs the migration service, and starts the
+Bot and Worker. PostgreSQL is not installed by this script.
+EOF
+}
+
+log() {
+    printf '==> %s\n' "$*"
+}
+
+warn() {
+    printf 'WARNING: %s\n' "$*" >&2
+}
+
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+cleanup() {
+    if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf -- "$WORK_DIR"
+    fi
+    if [ -n "${STAGED_ENV:-}" ] && [ -f "$STAGED_ENV" ]; then
+        rm -f -- "$STAGED_ENV"
+    fi
+    if [ -n "${NEW_BIN:-}" ] && [ -f "$NEW_BIN" ]; then
+        rm -f -- "$NEW_BIN"
+    fi
+}
+trap cleanup EXIT
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version)
+            [ "$#" -ge 2 ] || die "--version requires a release tag"
+            VERSION="$2"
+            shift 2
+            ;;
+        --with-web)
+            WITH_WEB=1
+            shift
+            ;;
+        --with-prune)
+            WITH_PRUNE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            die "unknown option: $1"
+            ;;
+    esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    die "run as root (for example with sudo)"
+fi
+[ "$(uname -s)" = "Linux" ] || die "this installer supports Linux only"
+[ -d /run/systemd/system ] || die "systemd is not running on this host"
+for cmd in systemctl install tar awk getent groupadd useradd mktemp id; do
+    command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
+done
+
+case "$(uname -m)" in
+    x86_64|amd64)
+        ARCH="x86_64"
+        ;;
+    aarch64|arm64)
+        ARCH="aarch64"
+        ;;
+    *)
+        die "unsupported architecture: $(uname -m) (supported: x86_64, aarch64)"
+        ;;
+esac
+
+if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ]; then
+    case "$VERSION" in
+        v*) ;;
+        *) VERSION="v$VERSION" ;;
+    esac
+    [[ "$VERSION" =~ ^v[0-9A-Za-z._-]+$ ]] || die "invalid release tag: $VERSION"
+fi
+
+fetch() {
+    local url="$1" output="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$output" \
+            || die "download failed: $url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --tries=3 --timeout=30 -O "$output" "$url" \
+            || die "download failed: $url"
+    else
+        die "curl or wget is required for a network install"
+    fi
+}
+
+read_env_value() {
+    local key="$1" file="$2" line value
+    line="$(grep -m1 -E "^[[:space:]]*${key}=" "$file" 2>/dev/null || true)"
+    if [ -z "$line" ]; then
+        printf ''
+        return 0
+    fi
+    value="${line#*=}"
+    if [ "${#value}" -ge 2 ]; then
+        case "$value" in
+            \"*\")
+                value="${value#\"}"
+                value="${value%\"}"
+                ;;
+            \'*\')
+                value="${value#\'}"
+                value="${value%\'}"
+                ;;
+        esac
+    fi
+    printf '%s' "$value"
+}
+
+set_env_value() {
+    local key="$1" value="$2" file="$3" tmp
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    tmp="$(mktemp "${file%/*}/.tgmo.env.XXXXXX")"
+    chmod 0600 "$tmp"
+    KEY="$key" VALUE="\"$value\"" awk '
+        BEGIN { key = ENVIRON["KEY"]; val = ENVIRON["VALUE"] }
+        {
+            p = index($0, "=")
+            if (p > 0 && substr($0, 1, p - 1) == key) {
+                if (!done) {
+                    print key "=" val
+                    done = 1
+                }
+                next
+            }
+            print
+        }
+        END {
+            if (!done) {
+                print key "=" val
+            }
+        }
+    ' "$file" > "$tmp"
+    mv -- "$tmp" "$file"
+}
+
+validate_env_file() {
+    local token admin_ids database_url
+    token="$(read_env_value TELEGRAM_BOT_TOKEN "$ENV_FILE")"
+    admin_ids="$(read_env_value TGMO_ADMIN_IDS "$ENV_FILE" | tr -d '[:space:]')"
+    database_url="$(read_env_value DATABASE_URL "$ENV_FILE")"
+
+    case "$token" in
+        ""|*replace-with*)
+            die "TELEGRAM_BOT_TOKEN is not configured in ${ENV_FILE}"
+            ;;
+    esac
+    [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] \
+        || die "TELEGRAM_BOT_TOKEN in ${ENV_FILE} does not look like a Bot API token"
+
+    [[ "$admin_ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] \
+        || die "TGMO_ADMIN_IDS in ${ENV_FILE} must be one or more positive numeric Telegram user IDs"
+    case ",${admin_ids}," in
+        *",123456789,"*)
+            warn "TGMO_ADMIN_IDS contains 123456789; make sure this is a real administrator ID"
+            ;;
+    esac
+
+    case "$database_url" in
+        postgres://*|postgresql://*) ;;
+        *)
+            die "DATABASE_URL in ${ENV_FILE} must start with postgres:// or postgresql://"
+            ;;
+    esac
+    case "$database_url" in
+        *change-me-please*|*replace-with*)
+            die "DATABASE_URL in ${ENV_FILE} still contains a placeholder"
+            ;;
+    esac
+    if [[ "$database_url" =~ [[:space:]] ]]; then
+        die "DATABASE_URL in ${ENV_FILE} must not contain whitespace"
+    fi
+}
+
+log "Checking the TGMO release package"
+
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+fi
+
+if [ -n "$SCRIPT_DIR" ] && [ -x "$SCRIPT_DIR/tgmo" ] && [ -d "$SCRIPT_DIR/systemd" ]; then
+    PKG_DIR="$SCRIPT_DIR"
+    log "Using local release package ${PKG_DIR}"
+else
+    if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+        RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+        REQUESTED="latest"
+    else
+        RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+        REQUESTED="$VERSION"
+    fi
+    ASSET="tgmo-linux-${ARCH}.tar.gz"
+    WORK_DIR="$(mktemp -d)"
+    log "Downloading TGMO ${REQUESTED} for ${ARCH}"
+    fetch "${RELEASE_BASE}/${ASSET}" "${WORK_DIR}/${ASSET}"
+    fetch "${RELEASE_BASE}/SHA256SUMS" "${WORK_DIR}/SHA256SUMS"
+
+    expected="$(awk -v name="$ASSET" '$2 == name { print $1; exit }' "${WORK_DIR}/SHA256SUMS")"
+    [ -n "$expected" ] || die "SHA256SUMS does not list ${ASSET}"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "${WORK_DIR}/${ASSET}" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "${WORK_DIR}/${ASSET}" | awk '{print $1}')"
+    else
+        die "sha256sum or shasum is required for a network install"
+    fi
+    [ "$actual" = "$expected" ] || die "checksum verification failed for ${ASSET}"
+    log "Checksum verified for ${ASSET}"
+
+    tar -xzf "${WORK_DIR}/${ASSET}" -C "$WORK_DIR" --no-same-owner
+    PKG_DIR="${WORK_DIR}/tgmo-linux-${ARCH}"
+fi
+
+[ -x "${PKG_DIR}/tgmo" ] || die "release package is missing the tgmo binary"
+[ -d "${PKG_DIR}/systemd" ] || die "release package is missing systemd units"
+[ -f "${PKG_DIR}/.env.example" ] || die "release package is missing .env.example"
+
+if [ -f "${PKG_DIR}/VERSION" ]; then
+    PKG_VERSION="$(tr -d '[:space:]' < "${PKG_DIR}/VERSION")"
+fi
+if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && [ -n "$PKG_VERSION" ] && [ "$VERSION" != "$PKG_VERSION" ]; then
+    die "release package is ${PKG_VERSION}, but --version requested ${VERSION}"
+fi
+
+log "Using TGMO ${PKG_VERSION:-release package} for ${ARCH}"
+
+install -d -m 0755 "$(dirname "$INSTALL_BIN")"
+NEW_BIN="$(mktemp /usr/local/bin/.tgmo.new.XXXXXX)"
+install -m 0755 "${PKG_DIR}/tgmo" "$NEW_BIN"
+if ! "$NEW_BIN" --version >/dev/null 2>&1; then
+    die "release binary cannot run on this host; check the architecture and glibc version (2.35+ required)"
+fi
+
+if [ ! -f "$ENV_FILE" ]; then
+    if ! (exec </dev/tty) 2>/dev/null; then
+        die "no terminal is available to collect configuration; create ${ENV_FILE} from .env.example and rerun"
+    fi
+
+    install -d -m 0750 "$CONF_DIR"
+    STAGED_ENV="$(mktemp "${CONF_DIR}/.tgmo.env.XXXXXX")"
+    install -m 0600 "${PKG_DIR}/.env.example" "$STAGED_ENV"
+    log "No ${ENV_FILE} found; collecting required configuration"
+    printf 'Get a Bot Token from @BotFather. Use numeric Telegram user IDs, not usernames.\n' >&2
+
+    while :; do
+        printf 'Telegram Bot Token (input hidden): ' >&2
+        IFS= read -r -s bot_token < /dev/tty || die "failed to read Bot Token"
+        printf '\n' >&2
+        case "$bot_token" in
+            ""|*replace-with*)
+                warn "Bot Token is empty or still a placeholder"
+                continue
+                ;;
+        esac
+        [[ "$bot_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] \
+            || { warn "expected a Bot Token such as 123456789:ABC..."; continue; }
+        break
+    done
+
+    while :; do
+        printf 'Numeric Telegram admin user IDs (comma-separated): ' >&2
+        IFS= read -r admin_ids < /dev/tty || die "failed to read admin IDs"
+        admin_ids="${admin_ids//[[:space:]]/}"
+        [[ "$admin_ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] \
+            || { warn "enter one or more positive numeric IDs separated by commas"; continue; }
+        break
+    done
+
+    while :; do
+        printf 'PostgreSQL DATABASE_URL (input hidden): ' >&2
+        IFS= read -r -s database_url < /dev/tty || die "failed to read DATABASE_URL"
+        printf '\n' >&2
+        case "$database_url" in
+            postgres://*|postgresql://*) ;;
+            *)
+                warn "DATABASE_URL must start with postgres:// or postgresql://"
+                continue
+                ;;
+        esac
+        case "$database_url" in
+            *change-me-please*|*replace-with*)
+                warn "DATABASE_URL still contains a placeholder"
+                continue
+                ;;
+        esac
+        if [[ "$database_url" =~ [[:space:]] ]]; then
+            warn "DATABASE_URL must not contain whitespace"
+            continue
+        fi
+        break
+    done
+
+    set_env_value TELEGRAM_BOT_TOKEN "$bot_token" "$STAGED_ENV"
+    set_env_value TGMO_ADMIN_IDS "$admin_ids" "$STAGED_ENV"
+    set_env_value DATABASE_URL "$database_url" "$STAGED_ENV"
+    mv -- "$STAGED_ENV" "$ENV_FILE"
+    STAGED_ENV=""
+    log "Wrote ${ENV_FILE} (mode 0600)"
+else
+    log "Using existing ${ENV_FILE}"
+fi
+
+validate_env_file
+
+web_enabled=0
+systemctl is-enabled --quiet tgmo-web.service 2>/dev/null && web_enabled=1 || true
+web_active=0
+systemctl is-active --quiet tgmo-web.service 2>/dev/null && web_active=1 || true
+prune_enabled=0
+systemctl is-enabled --quiet tgmo-prune.timer 2>/dev/null && prune_enabled=1 || true
+prune_active=0
+systemctl is-active --quiet tgmo-prune.timer 2>/dev/null && prune_active=1 || true
+
+ENABLE_WEB=0
+if [ "$WITH_WEB" = "1" ] || [ "$web_enabled" = "1" ] || [ "$web_active" = "1" ]; then
+    ENABLE_WEB=1
+fi
+ENABLE_PRUNE=0
+if [ "$WITH_PRUNE" = "1" ] || [ "$prune_enabled" = "1" ] || [ "$prune_active" = "1" ]; then
+    ENABLE_PRUNE=1
+fi
+
+log "Creating service user and installing files"
+if ! getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$SERVICE_GROUP"
+fi
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    nologin="/usr/sbin/nologin"
+    [ -x "$nologin" ] || nologin="/sbin/nologin"
+    [ -x "$nologin" ] || nologin="/bin/false"
+    useradd --system --gid "$SERVICE_GROUP" --home-dir /var/lib/tgmo --shell "$nologin" "$SERVICE_USER"
+fi
+
+install -d -m 0750 "$CONF_DIR"
+install -m 0644 "${PKG_DIR}"/systemd/*.service "${PKG_DIR}"/systemd/*.timer "$UNIT_DIR/"
+systemctl daemon-reload
+
+log "Stopping existing TGMO services"
+systemctl stop tgmo-bot.service tgmo-worker.service tgmo-web.service \
+    tgmo-prune.timer tgmo-prune.service
+
+mv -f -- "$NEW_BIN" "$INSTALL_BIN"
+NEW_BIN=""
+
+log "Applying database migrations"
+systemctl enable tgmo-migrate.service >/dev/null
+if ! systemctl restart tgmo-migrate.service; then
+    journalctl -u tgmo-migrate.service -n 50 --no-pager >&2 || true
+    die "database migration failed; fix ${ENV_FILE} or PostgreSQL, then rerun the installer"
+fi
+
+log "Starting TGMO services"
+systemctl enable --now tgmo-bot.service tgmo-worker.service
+if [ "$ENABLE_WEB" = "1" ]; then
+    systemctl enable --now tgmo-web.service
+fi
+if [ "$ENABLE_PRUNE" = "1" ]; then
+    systemctl enable --now tgmo-prune.timer
+fi
+
+sleep 2
+for unit in tgmo-bot.service tgmo-worker.service; do
+    if ! systemctl is-active --quiet "$unit"; then
+        warn "${unit} is not active; inspect: journalctl -u ${unit}"
+    fi
+done
+if [ "$ENABLE_WEB" = "1" ] && ! systemctl is-active --quiet tgmo-web.service; then
+    warn "tgmo-web.service is not active; inspect: journalctl -u tgmo-web.service"
+fi
+
+log "TGMO ${PKG_VERSION:-} installed"
+printf '\n'
+printf 'Configuration: %s\n' "$ENV_FILE"
+printf 'Status:  systemctl status tgmo-bot.service tgmo-worker.service\n'
+printf 'Logs:    journalctl -u tgmo-worker.service -f\n'
+if [ "$ENABLE_WEB" = "1" ]; then
+    printf 'Mini App web service is enabled on the configured TGMO_WEB_BIND; set up HTTPS reverse proxy and BotFather before use (docs/operations-m3.md).\n'
+else
+    printf 'Optional Mini App: sudo systemctl enable --now tgmo-web.service\n'
+fi
+if [ "$ENABLE_PRUNE" = "1" ]; then
+    printf 'Daily retention prune timer is enabled.\n'
+else
+    printf 'Optional daily prune: sudo systemctl enable --now tgmo-prune.timer\n'
+fi
+printf 'Next: send /start to the Bot from your administrator Telegram account.\n'

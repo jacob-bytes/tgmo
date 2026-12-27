@@ -12,6 +12,9 @@
 /target/
 **/target/
 
+# Local release packaging output
+/dist/
+
 # Local runtime data and browser profiles
 /data/
 /browser-data/

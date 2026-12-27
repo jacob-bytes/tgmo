@@ -109,6 +109,7 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 - 生产部署以 systemd 管理同一个 `tgmo` 二进制的子命令：`tgmo-migrate.service` 先以 oneshot 方式执行迁移，`tgmo-bot.service` 和 `tgmo-worker.service` 常驻，`tgmo-web.service` 与 `tgmo-prune.timer` 可选。
 - 配置由权限受限的 `/etc/tgmo/tgmo.env` 通过 systemd `EnvironmentFile` 注入；PostgreSQL 由主机或外部服务提供，不由仓库的部署单元安装。
 - 仓库当前只提供二进制 + systemd 部署，不提供容器镜像或 Compose 文件；该决定见 [ADR 0007](adr/0007-binary-systemd-deployment.md)。
+- 发布由 tag 触发 GitHub Actions：产出 Linux `x86_64`/`aarch64` 二进制、systemd 单元、`SHA256SUMS` 和 `install.sh`。安装脚本复用同一 systemd 单元和 env 约定，不改变组件边界；细节见 [ADR 0008](adr/0008-github-release-install.md) 和 [发布流程](release-process.md)。
 - CI 继续使用 GitHub Actions 配置的 PostgreSQL 测试服务运行自动化测试；它不参与生产部署。
 
 ## 3. 端到端数据流

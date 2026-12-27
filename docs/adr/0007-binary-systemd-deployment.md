@@ -4,6 +4,8 @@
 - 日期：2026-12-27
 - 决策人：项目维护者
 
+> 后续（2026-12-27）：ADR 0008 增加 tag 触发的 GitHub Release 构建和 `install.sh` 一键安装；仍保持本 ADR 的单二进制 + systemd 部署方式。
+
 ## 背景
 
 此前仓库提供了 `Dockerfile`、`.dockerignore` 和 `compose.yaml`，部署文档以 Docker Compose 为主要方式，并在同一个 Compose 项目里运行 PostgreSQL、迁移、Bot、Worker 和可选的 Web 服务。

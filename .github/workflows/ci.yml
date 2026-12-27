@@ -26,6 +26,10 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
+      - name: Check installer script syntax
+        run: |
+          bash -n install.sh
+          ./install.sh --help >/dev/null
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

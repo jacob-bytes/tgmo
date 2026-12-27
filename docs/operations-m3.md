@@ -41,6 +41,8 @@ curl -fsS http://127.0.0.1:8080/readyz
 
 `tgmo-web.service` 从 `/etc/tgmo/tgmo.env` 读取配置；默认 `TGMO_WEB_BIND=127.0.0.1:8080`，只监听本机回环地址。它依赖已成功执行的 `tgmo-migrate.service`，异常退出会由 systemd 重启。
 
+如果使用 GitHub Release 的 `install.sh` 安装，可加 `--with-web` 在首次安装时一并启用该服务；也可在安装后执行上面的 `systemctl enable --now`。重复运行安装脚本时，已启用的 Web 服务会被保留。
+
 不需要 Mini App 时不要启用该服务；已经启用时：
 
 ```bash

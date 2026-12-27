@@ -1,0 +1,178 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tgmo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tgmo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/tgmo_test
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --all-targets
+
+  build:
+    name: Build linux-${{ matrix.arch }}
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "$tag" != "$version" ] && [[ "$tag" != "$version"-* ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match workspace version ${version}" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+      - name: Build release binary
+        run: cargo build --locked --release -p tgmo
+      - name: Package release
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          pkg="tgmo-linux-${ARCH}"
+          rm -rf "dist/${pkg}"
+          mkdir -p "dist/${pkg}/systemd"
+          cp target/release/tgmo "dist/${pkg}/tgmo"
+          cp install.sh .env.example "dist/${pkg}/"
+          cp deploy/systemd/*.service deploy/systemd/*.timer "dist/${pkg}/systemd/"
+          printf '%s\n' "${GITHUB_REF_NAME}" > "dist/${pkg}/VERSION"
+          chmod 0755 "dist/${pkg}/tgmo" "dist/${pkg}/install.sh"
+          ./target/release/tgmo --version
+          tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
+          tar -tzf "dist/${pkg}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tgmo-linux-${{ matrix.arch }}
+          path: dist/tgmo-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Prepare checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp install.sh dist/install.sh
+          cd dist
+          sha256sum tgmo-linux-x86_64.tar.gz tgmo-linux-aarch64.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
+      - name: Write release notes
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          ## TGMO __TAG__
+
+          **Development preview.** This release is for environment validation, not the public MVP. Real Telegram end-to-end validation and license selection are still outstanding.
+
+          ### Assets
+
+          - `tgmo-linux-x86_64.tar.gz` — x86_64 Linux, built on Ubuntu 22.04 (glibc 2.35+)
+          - `tgmo-linux-aarch64.tar.gz` — aarch64 Linux, built on Ubuntu 22.04 (glibc 2.35+)
+          - `install.sh` — one-click installer
+          - `SHA256SUMS` — SHA-256 checksums for the assets above
+
+          ### Install
+
+          Requirements: Linux with systemd, PostgreSQL 16, a Telegram Bot Token, and numeric Telegram admin user ID(s).
+
+          Review the installer, then run it for this release:
+
+          ```bash
+          curl -fsSL https://github.com/__REPO__/releases/download/__TAG__/install.sh -o /tmp/tgmo-install.sh
+          sudo bash /tmp/tgmo-install.sh --version __TAG__
+          ```
+
+          Optional flags: `--with-web` (Mini App) and `--with-prune` (daily cleanup timer).
+
+          The installer verifies SHA256SUMS, configures `/etc/tgmo/tgmo.env` when missing, installs the systemd units, runs database migrations, and starts the core services. See [M1 operations](https://github.com/__REPO__/blob/__TAG__/docs/operations-m1.md) for manual installation, upgrade, and troubleshooting.
+
+          PostgreSQL is not installed by the package. License selection is still pending.
+          EOF
+          sed -e "s|__TAG__|${TAG}|g" -e "s|__REPO__|${REPO}|g" release-notes.md > release-notes.tmp
+          mv release-notes.tmp release-notes.md
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          assets=(
+            dist/tgmo-linux-x86_64.tar.gz
+            dist/tgmo-linux-aarch64.tar.gz
+            dist/install.sh
+            dist/SHA256SUMS
+          )
+          prerelease=()
+          case "$TAG" in
+            *-*) prerelease=(--prerelease) ;;
+          esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --title "TGMO ${TAG}" \
+              --notes-file release-notes.md \
+              "${prerelease[@]}"
+          fi
+          gh release view "$TAG" --json url,assets --jq '{url: .url, assets: [.assets[].name]}'

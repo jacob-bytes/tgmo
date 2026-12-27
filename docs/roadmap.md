@@ -63,7 +63,7 @@ M2 是 MVP 发布点。此前的版本必须标明是开发构建，不能暗示
 
 ## M3：更多适配器、Mini App 与高级选项
 
-状态：**进行中（2026-12-27）**。已完成首个切片：可选 `tgmo web` 提供的 Telegram Mini App 用户端，包含 `initData` 校验、商家/品类/商品与当前确认库存浏览、订阅查询/添加/暂停/恢复/取消，以及对应的测试与运行文档。运行说明见 [operations-m3.md](operations-m3.md)。其余 M3 项尚未开始。
+状态：**进行中（2026-12-27）**。已完成首个切片：可选 `tgmo web` 提供的 Telegram Mini App 用户端，包含 `initData` 校验、商家/品类/商品与当前确认库存浏览、订阅查询/添加/暂停/恢复/取消，以及对应的测试与运行文档。运行说明见 [operations-m3.md](operations-m3.md)。同时补充了 tag 触发的 GitHub Release 构建与 systemd 一键安装脚本，见 [发布流程](release-process.md)。其余 M3 项尚未开始。
 
 按真实需求选择顺序，不一次性全部实现：
 
