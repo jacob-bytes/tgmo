@@ -150,7 +150,7 @@ jobs:
           sha256sum tgmo-linux-x86_64.tar.gz tgmo-linux-aarch64.tar.gz install.sh sbom.cdx.json > SHA256SUMS
           cat SHA256SUMS
       - name: Attest release artifacts
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/tgmo-linux-x86_64.tar.gz
