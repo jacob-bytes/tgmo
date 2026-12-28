@@ -4,7 +4,7 @@
 
 TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页，识别明确确认的“缺货 → 有货”变化，通过 Telegram Bot 私信或频道通知订阅者；可选 Mini App 用户端用于浏览当前确认库存和管理订阅。
 
-> **当前状态：0.1.2 早期版本。** 自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验和订阅 API（89 项通过，另有 1 项默认忽略的实时站点 smoke test）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
+> **当前状态：0.1.3 早期版本。** 自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验、目录检索、商品历史以及安装器升级回滚（100 项 Rust 测试通过，另有 1 项默认忽略的实时站点 smoke test；另有 2 项 Node/jsdom 前端测试和安装器脚本测试）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
 
 ## Mini App 截图
 
@@ -19,10 +19,10 @@ TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持�
 - **共享监控**：按商家数据源轮询公开页面，不按订阅人数重复抓取；当前提供 WHMCS 商品列表解析器。
 - **明确库存转换**：首次发现只建立基线；`unknown` 和抓取失败不会当作缺货；只有确认的“缺货 → 有货”才生成补货事件，并遵守确认次数和冷却时间。
 - **双通道通知**：私信提供精确订阅，频道提供一对多发布；同一事件对同一目的地只生成一条投递。
-- **可靠投递**：事件与待投递记录在同一事务中写入；使用持久化队列、全局与单 Chat 限速、429 等待与抖动、有限重试和死信聚合告警。暂停、退订、删除资料或解绑频道会立即取消不再需要的待发送投递，发送前还会再次复核。
-- **管理员工具**：通过 Bot 管理商家、数据源、频道绑定和队列；频道绑定前通过 Telegram 验证 Bot 是否具备发帖权限，失权时自动暂停并告警。
-- **Mini App**：每个 API 请求校验 Telegram `initData` 的签名和时效；支持商家 → 品类 → 商品浏览、当前确认库存展示和订阅管理；允许从 Telegram Web 的 iframe 打开。
-- **部署与发布**：单个 `tgmo` 二进制，支持 `migrate`、`bot`、`worker`、`prune`、`web` 子命令；GitHub Release 提供 Linux `x86_64`/`aarch64` 包、systemd 单元和 `install.sh`。
+- **可靠投递**：事件与待投递记录在同一事务中写入；使用持久化队列、全局与单 Chat 限速、429 等待与抖动、有限重试和死信聚合告警。补货通知在商品 URL 有效且不过长时附带“查看商品”URL 按钮。暂停、退订、删除资料或解绑频道会立即取消不再需要的待发送投递，发送前还会再次复核。
+- **管理员工具**：通过 Bot 管理商家、多个数据源、频道绑定和队列；可以单独启停数据源、调整检查间隔、修改 URL，并按明确确认删除商家/数据源。商家、数据源和频道列表支持按页码翻阅；用户浏览菜单也支持上一页/下一页并优先编辑原消息。支持 `/admin status`、`/admin test_source` 和 `tgmo doctor` 诊断。频道绑定前通过 Telegram 验证 Bot 是否具备发帖权限，失权时自动暂停并告警。
+- **Mini App**：每个 API 请求校验 Telegram `initData` 的签名和时效；支持商家/商品搜索、库存筛选、排序、分页、订阅搜索/筛选、取消订阅撤销以及商品库存/价格变化历史；允许从 Telegram Web 的 iframe 打开。
+- **部署与发布**：单个 `tgmo` 二进制，支持 `migrate`、`bot`、`worker`、`prune`、`web`、`doctor`、`metrics` 子命令；可选启用受 Bearer Token 保护的 `/metrics`，提供 Prometheus 文本指标。GitHub Release 提供 Linux `x86_64`/`aarch64` 包、systemd 单元、`install.sh` 和 CycloneDX SBOM。
 
 ## 安装
 
@@ -49,8 +49,9 @@ sudo bash /tmp/tgmo-install.sh
 | 无参数 | 下载并校验最新普通 release，安装/升级 Bot 与 Worker | 必须提供 Postgres、Token 和 env 配置；迁移成功后启动核心服务 |
 | `--upgrade` | 显式升级已有安装；默认升级到最新普通 release，也可配合 `--version` 指定目标 | 目标版本必须严格高于已安装版本；同版本重装和降级会被拒绝；需已有安装 |
 | `--with-web` | 额外启用并启动 `tgmo-web.service`，提供 Mini App 页面和 API | 默认不启用；需要另行配置 HTTPS 反向代理和 BotFather |
+| `--web-port <port>` | 将 Mini App 的本地监听地址设为 `127.0.0.1:<port>`，范围 1024–65535 | 默认 `8080`；首次交互安装且带 `--with-web` 时会提示输入，已有 env 只有在显式传参时才更新 |
 | `--with-prune` | 额外启用并启动 `tgmo-prune.timer`，每天按保留期清理终态历史 | 默认不启用 |
-| `--version <tag>` | 安装指定发布版本，例如 `v0.1.2`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
+| `--version <tag>` | 安装指定发布版本，例如 `v0.1.3`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
 | `-h`、`--help` | 显示安装器帮助并退出 | 不修改系统 |
 
 例如，同时启用 Mini App 和每日清理：
@@ -59,10 +60,16 @@ sudo bash /tmp/tgmo-install.sh
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
 ```
 
+自定义 Mini App 本地端口：
+
+```bash
+sudo bash /tmp/tgmo-install.sh --with-web --web-port 18080
+```
+
 指定版本安装或重装：
 
 ```bash
-sudo bash /tmp/tgmo-install.sh --version v0.1.2
+sudo bash /tmp/tgmo-install.sh --version v0.1.3
 ```
 
 ### 关于 `--with-web`：Mini App 页面在哪里？
@@ -72,7 +79,7 @@ Mini App 的 HTML、JavaScript 和 CSS 位于仓库的 [crates/tgmo/web/](crates
 - 发布包和本机不需要另外安装前端文件，也没有 Node 构建步骤或独立的静态站点目录。
 - 同一个 `tgmo` 二进制除了 `bot`、`worker`、`migrate`、`prune`，还提供 `web` 子命令。
 - `--with-web` 只做一件事：安装器启用并启动 `tgmo-web.service`，由系统运行 `/usr/local/bin/tgmo web`。
-- `tgmo web` 默认监听 `127.0.0.1:8080`（可用 `TGMO_WEB_BIND` 修改）。它**不会**自动配置公网 HTTPS、证书或反向代理。
+- `tgmo web` 默认监听 `127.0.0.1:8080`。安装器可用 `--web-port <端口>` 修改（范围 1024–65535），交互式首次安装且启用 Web 时也会提示输入端口；写入的值是 `TGMO_WEB_BIND=127.0.0.1:<端口>`。它**不会**自动配置公网 HTTPS、证书或反向代理，修改端口后反向代理也必须指向新端口。
 - 要在 Telegram 中打开，还需要按 [M3 运行说明](docs/operations-m3.md) 配置 HTTPS 反向代理，并在 BotFather 中设置 Mini App/菜单按钮的 URL。
 
 因此，`--with-web` 不是“自动生成一个可访问的网站”，而是“启用发布二进制中已经内置的 Mini App 服务”。Web 进程只读取 PostgreSQL 中的目录和订阅，并校验 Telegram `initData`；它不抓取商家页面，也不代替 Bot/Worker 发送通知。
@@ -97,9 +104,9 @@ sudo bash /tmp/tgmo-install.sh --upgrade
 sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 ```
 
-升级会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态，停止旧服务、替换二进制和 systemd 单元、执行数据库迁移，再启动服务。升级前请先备份数据库并查看目标版本 release notes；迁移失败时不会自动回退旧二进制或数据库。
+升级会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。带 `--upgrade` 时，安装器要求先提供 `pg_dump`/`pg_restore`，会在停服务前自动备份数据库、旧二进制、systemd 单元和 env 到 `/var/backups/tgmo`；迁移失败会自动恢复备份和升级前的服务状态。备份文件会保留，便于人工恢复。
 
-数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本有 `v0.1.0`、`v0.1.1` 和 `v0.1.2`，迁移文件相同，后两个版本未新增迁移；尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
+数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本有 `v0.1.0`、`v0.1.1`、`v0.1.2` 和 `v0.1.3`；前三个版本迁移文件相同，`v0.1.3` 新增了 `offer_history` 迁移。尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
 
 ## Telegram Bot 与频道配置
 
@@ -214,7 +221,7 @@ Bot 重新通过验证后才会恢复发布。频道成员由 Telegram 管理，
 
 ## 开发与测试
 
-需要 Rust 1.85+、PostgreSQL 16 和 `DATABASE_URL`。测试使用独立的 PostgreSQL 测试数据库，不访问真实 Telegram 或第三方商家站点（实时 WHMCS smoke test 默认忽略）。
+需要 Rust 1.85+、PostgreSQL 16 和 `DATABASE_URL`；前端测试需要 Node.js 24+。测试使用独立的 PostgreSQL 测试数据库，不访问真实 Telegram 或第三方商家站点（实时 WHMCS smoke test 默认忽略）。
 
 ```bash
 cargo fmt --all -- --check
@@ -222,7 +229,13 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --bins --lib
 cargo test --locked --workspace --all-targets
 bash -n install.sh
+bash -n scripts/release-changes.sh
 bash tests/install_version_compare.sh
+bash tests/install_upgrade_backup.sh
+bash tests/release_changes_prefix.sh
+python3 scripts/generate-sbom.py /tmp/tgmo-sbom.cdx.json
+npm ci
+npm run test:web
 ```
 
 ## 文档
@@ -247,9 +260,10 @@ bash tests/install_version_compare.sh
 
 - 只支持公开、普通 HTTP/HTML 页面；不会绕过 Cloudflare、验证码或其他访问控制，也不提供自动购买或下单。
 - Bot 的命令和回调回复使用进程内限速器和有界并发，但不进入持久 `deliveries` 队列；发送失败或 429 时当前回复可能丢失，需要用户重试。补货通知和管理员告警仍走持久队列。
-- 默认只支持一个 Bot 轮询实例和一个 Worker；没有引入 Redis 或多实例分布式协调。
+- 默认只支持一个 Bot 轮询实例和一个 Worker；Bot/Worker 启动时会获取 PostgreSQL advisory lock，防止误启动重复实例，但仍没有 Redis 或多实例分布式协调。
 - 真实 Telegram 客户端、Telegram Web、真实频道验证、真实 Linux/systemd 主机安装和 HTTPS 反向代理尚未完成自动化端到端验证。
 - 当前只有一个 WHMCS 商品列表适配器，且不解析 JavaScript 动态渲染的商品库存。
+- 界面和 Bot 文案目前以中文为主，尚未提供完整 i18n；Release 目前提供 SHA-256 校验和、SBOM 与 GitHub artifact attestation，尚未使用独立的加密签名密钥。
 
 ## 许可证
 
