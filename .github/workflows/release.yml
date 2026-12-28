@@ -118,7 +118,7 @@ jobs:
           ./target/release/tgmo --version
           tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
           tar -tzf "dist/${pkg}.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tgmo-linux-${{ matrix.arch }}
           path: dist/tgmo-linux-${{ matrix.arch }}.tar.gz
