@@ -2,7 +2,7 @@
 
 > 工作名，最终项目名称待定。
 
-TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页，识别明确确认的“缺货 → 有货”变化，通过 Telegram Bot 私信或频道通知订阅者；可选 Mini App 用户端用于浏览当前确认库存和管理订阅。
+TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页，识别明确确认的“缺货 → 有货”变化，通过 Telegram Bot 私信或频道通知订阅者；可选 Mini App 用户端用于浏览当前确认库存和管理订阅，可选 Admin Web 管理面板用于商家、数据源、频道和队列管理。
 
 > **当前状态：0.1.5 早期版本。** 本版本加入 Admin Web 频道绑定/解绑/启停、会话上限与撤销全部、登录兑换限流和审计详情展示。自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验、目录检索、商品历史、Admin Web 登录/会话/CSRF、频道操作以及安装器升级回滚（112 项 Rust 测试通过，另有 1 项默认忽略的实时站点 smoke test；另有 4 项 Node/jsdom 前端测试和安装器脚本测试）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
 
@@ -13,6 +13,35 @@ TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持�
 | ![商家目录](docs/screenshots/mini-app-merchants.png) | ![当前库存](docs/screenshots/mini-app-stock.png) | ![我的订阅](docs/screenshots/mini-app-subscriptions.png) | ![深色主题](docs/screenshots/mini-app-dark.png) |
 
 截图来自本仓库 Mini App 的本地实际运行，使用合成测试数据（用户名 “Lin”，商家 **Kumo Cloud / Northstar Host / Harbor VPS**）和 Telegram WebApp 测试桩；不是对真实 Telegram 客户端、真实商家或真实在售库存的验证。
+
+## Admin Web 截图
+
+![Admin Web 桌面管理界面](docs/screenshots/admin-web.png)
+
+Admin Web 是独立于 Mini App 的桌面浏览器管理面板。截图来自本地真实运行的 Admin Web 进程，登录使用合成管理员和合成数据（`Browser Smoke Merchant`、`TGMO Test Channel`），不是真实 Telegram 账号或真实商家验证。
+
+## Admin Web 管理面板
+
+Admin Web 默认不启用，也不会随 `--with-web` 或 `--with-prune` 一起启动。它使用独立进程 `tgmo admin-web`、独立回环端口（默认 `127.0.0.1:8081`）和独立浏览器登录，不复用 Mini App 的 Telegram `initData`。
+
+启用方式：
+
+```bash
+sudo bash /tmp/tgmo-install.sh \
+  --with-admin-web \
+  --admin-web-url https://admin.example.com
+```
+
+启用后：
+
+1. 在 Bot 私聊发送 `/admin web`；
+2. Bot 返回短时效、一次性的登录链接；
+3. 在桌面浏览器打开链接，兑换管理员会话；
+4. 管理商家、数据源、频道绑定、队列和审计记录。
+
+画面包含商家/数据源管理、`test_source` 试运行、频道绑定/解绑/启停、队列概览和最近管理员审计详情。频道绑定和重新启用需要 Admin Web 进程可选读取 `TELEGRAM_BOT_TOKEN` 做 Telegram 权限验证；未配置时仍可查看、解绑和停用频道。
+
+Admin Web 使用独立会话、CSRF、会话数量上限、撤销全部会话和登录兑换限流。生产环境必须通过独立 HTTPS 域名反向代理访问，不要把回环端口直接暴露到公网。完整配置、反向代理、API 和排错见 [Admin Web 运行说明](docs/operations-admin.md)。
 
 ## 能做什么
 
@@ -41,7 +70,7 @@ sudo bash /tmp/tgmo-install.sh
 - **管理员数字 Telegram 用户 ID**：逗号分隔的数字 ID 列表，可以留空；留空时 Bot 的 `/admin` 命令和频道管理不可用。用户名（`@name`）不能用于管理员配置。
 - **PostgreSQL `DATABASE_URL`**：`postgres://` 或 `postgresql://` 连接串，输入时不回显。
 
-配置写入 `/etc/tgmo/tgmo.env`（`root:root`、`0600`）。已有 env 文件不会被覆盖；如果它的所有者或权限更宽松，安装器会收紧权限。重复运行脚本会保留已启用的 Web 和清理定时器状态。
+配置写入 `/etc/tgmo/tgmo.env`（`root:root`、`0600`）。已有 env 文件不会被覆盖；如果它的所有者或权限更宽松，安装器会收紧权限。重复运行脚本会保留已启用的 Web、Admin Web 和清理定时器状态。
 
 ### 安装参数
 
@@ -96,7 +125,7 @@ Mini App 的 HTML、JavaScript 和 CSS 位于仓库的 [crates/tgmo/web/](crates
 
 因此，`--with-web` 不是“自动生成一个可访问的网站”，而是“启用发布二进制中已经内置的 Mini App 服务”。Web 进程只读取 PostgreSQL 中的目录和订阅，并校验 Telegram `initData`；它不抓取商家页面，也不代替 Bot/Worker 发送通知。
 
-Admin Web 同样内嵌在二进制中，但由独立的 `tgmo admin-web` 进程提供，监听默认 `127.0.0.1:8081`。它不使用 Mini App 的 `initData` 登录，而是由 Bot `/admin web` 发放一次性链接并在服务端建立会话；只需为它配置独立的 HTTPS 域名。完整部署和排错见 [Admin Web 运行说明](docs/operations-admin.md)。
+Admin Web 同样内嵌在二进制中，但由独立的 `tgmo admin-web` 进程提供，监听默认 `127.0.0.1:8081`，需要单独的 `--with-admin-web` 才会启用。它不使用 Mini App 的 `initData` 登录，而是由 Bot `/admin web` 发放一次性链接并在服务端建立会话；只需为它配置独立的 HTTPS 域名。完整部署、频道验证 Token、会话管理和排错见 [Admin Web 运行说明](docs/operations-admin.md)。
 
 离线包、手工安装、升级与排错见 [M1 运行说明](docs/operations-m1.md#4-用二进制和-systemd-部署)。
 
@@ -118,7 +147,7 @@ sudo bash /tmp/tgmo-install.sh --upgrade
 sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 ```
 
-升级会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。带 `--upgrade` 时，安装器要求先提供 `pg_dump`/`pg_restore`，会在停服务前自动备份数据库、旧二进制、systemd 单元和 env 到 `/var/backups/tgmo`；迁移失败会自动恢复备份和升级前的服务状态。备份文件会保留，便于人工恢复。
+升级会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web、Admin Web 和 prune 状态。带 `--upgrade` 时，安装器要求先提供 `pg_dump`/`pg_restore`，会在停服务前自动备份数据库、旧二进制、systemd 单元和 env 到 `/var/backups/tgmo`；迁移失败会自动恢复备份和升级前的服务状态。备份文件会保留，便于人工恢复。
 
 数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本有 `v0.1.0`、`v0.1.1`、`v0.1.2`、`v0.1.3`、`v0.1.4` 和 `v0.1.5`；前三个版本迁移文件相同，`v0.1.3` 新增了 `offer_history` 迁移，`v0.1.4` 新增 Admin Web 登录 token/会话迁移，`v0.1.5` 没有新增数据库迁移。尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
 
