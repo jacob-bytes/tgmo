@@ -2,12 +2,12 @@
 
 > 状态：M1 纵向切片已实现，2026-12-27 通过自动化测试。该阶段只有 Bot 私信投递，频道发布在 M2 加入。
 >
-> 本文保留为 M1 基础安装与历史记录。频道、管理员告警和 5,000 条队列测试见 [M2 实现与运行说明](operations-m2.md)；当前 Mini App 的部署与 HTTPS 说明见 [M3 实现与运行说明](operations-m3.md)。
+> 本文保留为 M1 基础安装与历史记录。频道、管理员告警和 5,000 条队列测试见 [M2 实现与运行说明](operations-m2.md)；当前 Mini App 的部署与 HTTPS 说明见 [M3 实现与运行说明](operations-m3.md)；独立管理后台见 [Admin Web 运行说明](operations-admin.md)。
 
 ## 1. M1 已实现
 
 - Rust Cargo workspace：`tgmo-core`（领域、抓取、存储、监控、投递）和 `tgmo`（CLI、teloxide Bot、Worker、真实 Telegram Sender）。
-- 单二进制子命令：`tgmo migrate`、`tgmo bot`、`tgmo worker`、`tgmo prune`、`tgmo web`、`tgmo doctor`、`tgmo metrics`。
+- 单二进制子命令：`tgmo migrate`、`tgmo bot`、`tgmo worker`、`tgmo prune`、`tgmo web`、`tgmo admin-web`、`tgmo doctor`、`tgmo metrics`。
 - PostgreSQL 初始迁移：商家、数据源、商品、商品状态、用户、订阅、补货事件、投递和后台审计。
 - `whmcs` 适配器，支持样例站点使用的 `.tt-single-product` / `.qty` 列表结构；未知页面结构是解析失败，缺库存字段是 `unknown`。
 - 共享抓取调度：到期领取、数据源租约、失败退避、成功后的间隔与抖动、每域名请求间隔、robots.txt 检查、手动重定向和 SSRF 防护。
@@ -15,7 +15,7 @@
 - Bot 私信订阅、暂停、恢复、取消、删除资料；管理员添加、启用和停用受支持的商家。
 - 持久化投递队列：全局限速、单聊间隔、`429 retry_after`、有限重试、不可达用户处理、租约恢复、发送前订阅复核。
 - 发送前过期判断；同一商品的较新补货会取代同一目的地尚未发送的旧补货。
-- 管理诊断：`/admin merchants`、`/admin sources`、`/admin queue`、`/admin status`、`/admin test_source`；命令行诊断使用 `tgmo doctor`，Prometheus 文本指标使用 `tgmo metrics`。
+- 管理诊断：`/admin merchants`、`/admin sources`、`/admin queue`、`/admin status`、`/admin test_source`；`/admin web` 可生成一次性 Admin Web 登录链接。命令行诊断使用 `tgmo doctor`，Prometheus 文本指标使用 `tgmo metrics`。
 - systemd 部署单元（[deploy/systemd](../deploy/systemd/)）、环境变量样例和 CI 配置。
 - GitHub Release 发布工作流与 `install.sh` systemd 安装脚本。
 
@@ -27,7 +27,7 @@
 
 - Telegram 频道绑定、频道发布、频道失权诊断（M2）。
 - 数据源或频道异常时主动私信提醒管理员（M2；目前管理员主动查看诊断）。
-- Mini App（M3 已加入用户端，见 [operations-m3.md](operations-m3.md)）、管理后台、图片或按钮式通知模板。
+- Mini App（M3 已加入用户端，见 [operations-m3.md](operations-m3.md)）。独立 Admin Web 已在后续切片加入，见 [operations-admin.md](operations-admin.md)；M1 当时不包含管理后台。
 - 浏览器抓取。当前只支持普通 HTTP/HTML 适配器。
 - 每用户命令速率限制、分布式多 Notifier 限速。
 - 许可证选择。
@@ -64,7 +64,8 @@ sudo bash /tmp/tgmo-install.sh
 ```bash
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
 sudo bash /tmp/tgmo-install.sh --with-web --web-port 18080
-sudo bash /tmp/tgmo-install.sh --version v0.1.3   # 替换为实际 tag
+sudo bash /tmp/tgmo-install.sh --with-admin-web --admin-web-url https://admin.example.com
+sudo bash /tmp/tgmo-install.sh --version v0.1.4   # 替换为实际 tag
 sudo bash /tmp/tgmo-install.sh --upgrade
 sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 ```
@@ -72,9 +73,12 @@ sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 - `--upgrade`：显式升级已有安装，默认升级到最新普通 release，也可以配合 `--version <tag>` 指定目标；目标版本必须严格高于当前已安装版本，同版本重装和降级会被拒绝，见 [升级指南](upgrading.md)。
 - `--with-web`：启用 `tgmo-web.service`。Mini App 的 HTML/JS/CSS 已嵌入同一个 `tgmo` 二进制，此参数只启用并启动服务，不会安装额外的 Web 文件；还需要 HTTPS 反向代理和 BotFather 配置，见 [operations-m3.md](operations-m3.md)。
 - `--web-port <port>`：把 `TGMO_WEB_BIND` 设置为 `127.0.0.1:<port>`，范围 1024–65535，默认 8080。首次交互安装且启用 Web 时会提示输入端口；对已有 env 文件只有显式传入该参数才会更新，并会检查该 loopback 端口是否已被占用。修改后需要同步更新反向代理。
+- `--with-admin-web`：启用并启动独立的 `tgmo-admin-web.service`。Admin Web 需要 `TGMO_ADMIN_WEB_URL`；首次交互安装且启用时会提示输入，已有安装缺少该值时也会要求填写。部署和安全边界见 [operations-admin.md](operations-admin.md)。
+- `--admin-web-port <port>`：把 `TGMO_ADMIN_WEB_BIND` 设置为 `127.0.0.1:<port>`，范围 1024–65535，默认 8081，并检查 loopback 端口占用。
+- `--admin-web-url <url>`：设置 `TGMO_ADMIN_WEB_URL`。非回环主机必须使用 https，不能包含路径、查询或 fragment；Bot 的 `/admin web` 使用同一地址生成登录链接。
 - `--with-prune`：启用每天运行的 `tgmo-prune.timer`。
 - `--version <tag>`：安装指定 release；默认使用 GitHub 的最新普通 release，预发布 tag 需要显式指定。
-- 升级已有安装推荐使用 `--upgrade`；它会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。不带 `--upgrade` 的重复运行仍按安装/重装处理，不执行严格升级版本比较。没有终端且 env 文件不存在时，脚本在修改系统前退出。完整说明见 [升级指南](upgrading.md)。
+- 升级已有安装推荐使用 `--upgrade`；它会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web、Admin Web 和 prune 状态。不带 `--upgrade` 的重复运行仍按安装/重装处理，不执行严格升级版本比较。没有终端且 env 文件不存在时，脚本在修改系统前退出。完整说明见 [升级指南](upgrading.md)。
 
 离线或先校验再安装：
 
@@ -169,9 +173,9 @@ M1 只需要一个 `tgmo-bot` 和一个 `tgmo-worker`。不要在 systemd 之外
 
 当前 `bot` 和 `worker` 启动时还会分别获取 PostgreSQL session advisory lock；如果同一数据库上已有对应实例在运行，新进程会退出并报错。这个锁不能替代多实例设计，只用于防止误启动重复进程。
 
-单元按 `network-online.target`、可选的本地 `postgresql.service`、`tgmo-migrate.service` 的顺序启动；`After=postgresql.service` 在数据库不在本机时只是无效的顺序约束，不会要求安装 PostgreSQL 单元。Bot、Worker 和 Web 异常退出会自动重启。
+单元按 `network-online.target`、可选的本地 `postgresql.service`、`tgmo-migrate.service` 的顺序启动；`After=postgresql.service` 在数据库不在本机时只是无效的顺序约束，不会要求安装 PostgreSQL 单元。Bot、Worker、Mini App Web 和 Admin Web 异常退出会自动重启。
 
-`tgmo-web.service`（Mini App）和 `tgmo-prune.timer`（定期清理）也已随单元文件安装，但上面的命令不会启用它们；使用方式分别见 [operations-m3.md](operations-m3.md) 和 [operations-m2.md](operations-m2.md#31-数据保留与定期清理)。单元启用了只读系统文件、私有临时目录等基本隔离；如某个组件需要额外可写路径，应通过 systemd drop-in 调整，而不是取消用户隔离。
+`tgmo-web.service`（Mini App）、`tgmo-admin-web.service`（桌面管理后台）和 `tgmo-prune.timer`（定期清理）也已随单元文件安装，但上面的命令不会启用它们；使用方式分别见 [operations-m3.md](operations-m3.md)、[operations-admin.md](operations-admin.md) 和 [operations-m2.md](operations-m2.md#31-数据保留与定期清理)。单元启用了只读系统文件、私有临时目录等基本隔离；如某个组件需要额外可写路径，应通过 systemd drop-in 调整，而不是取消用户隔离。
 
 ### 4.6 诊断与指标
 
@@ -182,7 +186,7 @@ sudo systemctl start tgmo-doctor.service
 sudo journalctl -u tgmo-doctor.service -n 100 --no-pager
 ```
 
-它会检查 PostgreSQL、迁移状态、队列、数据源、频道发帖权限、Bot Token、Web bind 和 `/etc/tgmo/tgmo.env` 权限；有失败项时服务以非零状态退出。也可以在加载相同环境变量后直接运行 `tgmo doctor`。
+它会检查 PostgreSQL、迁移状态、队列、数据源、频道发帖权限、Bot Token、Web/Admin Web 配置和 `/etc/tgmo/tgmo.env` 权限；有失败项时服务以非零状态退出。也可以在加载相同环境变量后直接运行 `tgmo doctor`。
 
 `tgmo metrics` 输出 Prometheus 文本格式的队列/数据源/频道指标。配置了 `TGMO_METRICS_TOKEN` 时，`tgmo web` 还会提供受 Bearer Token 保护的 `GET /metrics`；未配置 Token 时该路径返回 404。
 
@@ -253,6 +257,10 @@ systemd 从 `/etc/tgmo/tgmo.env` 读取这些变量；本地 Cargo 从项目根�
 | `DATABASE_URL` | 无，必填 | PostgreSQL 连接串 |
 | `TELEGRAM_BOT_TOKEN` | 无，`bot`/`worker`/`web` 必填 | 不写入仓库；生产环境用权限受限的 env 文件注入 |
 | `TGMO_ADMIN_IDS` | 空 | 逗号分隔的数字 Telegram 用户 ID；空表示没有管理员，不会被猜测为“所有人都是管理员” |
+| `TGMO_ADMIN_WEB_BIND` | `127.0.0.1:8081` | 可选 Admin Web 监听地址；默认仅回环 |
+| `TGMO_ADMIN_WEB_URL` | 无 | Admin Web 浏览器基地址；`admin-web` 启动必填，Bot `/admin web` 也用它生成登录链接。非回环主机必须 https |
+| `TGMO_ADMIN_LOGIN_TTL_SECONDS` | `300` | 一次性管理员登录链接有效期，60–3600 秒 |
+| `TGMO_ADMIN_SESSION_TTL_SECONDS` | `43200` | 管理员浏览器会话绝对有效期，300–604800 秒 |
 | `TGMO_FETCH_TIMEOUT_SECONDS` | 25 | 单次 HTTP 请求超时 |
 | `TGMO_MAX_RESPONSE_BYTES` | 2097152 | 响应体上限 |
 | `TGMO_FETCH_DOMAIN_INTERVAL_MS` | 1000 | 同一 host 的请求最小间隔 |
@@ -274,7 +282,7 @@ systemd 从 `/etc/tgmo/tgmo.env` 读取这些变量；本地 Cargo 从项目根�
 | `TGMO_DEFAULT_COOLDOWN_SECONDS` | 300 | 新数据源补货通知冷却时间 |
 | `TGMO_USER_AGENT` / `TGMO_ROBOTS_AGENT` | 内置值 | 抓取 User-Agent 和 robots agent 名 |
 
-运行期修改默认轮询参数不会自动改写已存在数据源。M1 的 Bot 管理命令不提供修改间隔的入口，需要等待后续管理功能或直接编写受审计的数据库迁移/管理脚本。
+运行期修改默认轮询参数不会自动改写已存在数据源。管理员可以用 `/admin source_interval <数据源ID> <秒数>` 或 Admin Web 修改单个数据源的检查间隔；修改会写入管理员审计。
 
 ## 8. 队列和重试语义
 
@@ -298,7 +306,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 ```
 
-M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 Mini App 切片，共 100 项 Rust 测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、立即退订取消、队列取代、租约恢复、数据源管理、诊断、单实例锁、商品历史、Telegram `initData` 校验、Mini App 搜索/分页/历史、Bot 列表分页与回复限速、消息长度边界等路径。
+M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 和 Admin Web 切片，共 108 项 Rust 测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证) 与 [Admin Web 运行说明](operations-admin.md)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、立即退订取消、队列取代、租约恢复、数据源管理、诊断、单实例锁、商品历史、Telegram `initData` 校验、Mini App 搜索/分页/历史、Admin Web 会话/CSRF、Bot 列表分页与回复限速、消息长度边界等路径。
 
 真实站点 smoke test（会产生一次公网请求并遵守 robots.txt）：
 

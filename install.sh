@@ -12,10 +12,14 @@ SERVICE_GROUP="tgmo"
 BACKUP_PARENT="/var/backups/tgmo"
 
 WITH_WEB=0
+WITH_ADMIN_WEB=0
 WITH_PRUNE=0
 UPGRADE=0
 VERSION=""
 WEB_PORT=""
+ADMIN_WEB_PORT=""
+ADMIN_WEB_URL=""
+EXISTING_ADMIN_WEB_URL=""
 WORK_DIR=""
 STAGED_ENV=""
 PKG_DIR=""
@@ -23,6 +27,8 @@ PKG_VERSION=""
 CURRENT_VERSION=""
 WEB_BIND=""
 PREVIOUS_WEB_BIND="127.0.0.1:8080"
+ADMIN_WEB_BIND=""
+PREVIOUS_ADMIN_WEB_BIND="127.0.0.1:8081"
 NEW_BIN=""
 BACKUP_PATH=""
 bot_enabled=0
@@ -54,6 +60,17 @@ Options:
                    and CSS are embedded in the tgmo binary; --with-web only
                    enables the service. HTTPS reverse proxy and BotFather
                    configuration are still required.
+  --admin-web-port <port> Set the Admin Web port on TGMO_ADMIN_WEB_BIND
+                   (default 8081; allowed 1024-65535). The bind address
+                   remains 127.0.0.1.
+  --admin-web-url <url> Set the browser-facing TGMO_ADMIN_WEB_URL. Use an
+                   https:// URL for a public host, or a loopback URL for
+                   local-only use. The value must not include a path, query,
+                   or fragment.
+  --with-admin-web Enable and start tgmo-admin-web.service. An Admin Web URL
+                   is required; if omitted on a fresh interactive install it
+                   is prompted for. The Bot's /admin web command uses the same
+                   TGMO_ADMIN_WEB_URL to issue one-time login links.
   --with-prune     Enable and start the daily retention prune timer.
   -h, --help       Show this help.
 
@@ -68,6 +85,12 @@ web assets or Node build are installed. tgmo-web.service listens on
 TGMO_WEB_BIND (default 127.0.0.1:8080) and is not exposed to the internet by
 this script. TGMO_ADMIN_IDS may be left empty, but /admin commands require at
 least one configured administrator.
+
+The optional desktop Admin Web is served by `tgmo admin-web` and listens on
+TGMO_ADMIN_WEB_BIND (default 127.0.0.1:8081), separate from the Mini App.
+Set TGMO_ADMIN_WEB_URL to the exact browser-facing base URL; it is also needed
+for the Bot's /admin web command. Use HTTPS behind a reverse proxy before
+exposing it outside the host.
 
 With --upgrade, the installer first verifies pg_dump/pg_restore, backs up the
 database, current binary, systemd units, and env file under
@@ -93,6 +116,27 @@ function validate_web_port() {
     [[ "$port" =~ ^[1-9][0-9]*$ ]] || return 1
     [ "${#port}" -le 5 ] || return 1
     [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]
+}
+
+function validate_admin_web_url() {
+    local url="$1"
+    [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && return 0
+    [[ "$url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/?$ ]] && return 0
+    return 1
+}
+
+function prompt_admin_web_url() {
+    local input
+    while :; do
+        printf 'Admin Web public base URL (for example https://admin.example.com): ' >&2
+        IFS= read -r input < /dev/tty || die "failed to read Admin Web URL"
+        input="${input%/}"
+        if validate_admin_web_url "$input"; then
+            ADMIN_WEB_URL="$input"
+            return 0
+        fi
+        warn "enter https://<host> (or http://127.0.0.1:<port> for local-only use) without a path"
+    done
 }
 
 function loopback_web_port() {
@@ -134,12 +178,26 @@ while [ "$#" -gt 0 ]; do
             WEB_PORT="$2"
             shift 2
             ;;
+        --admin-web-port)
+            [ "$#" -ge 2 ] || die "--admin-web-port requires a port number"
+            ADMIN_WEB_PORT="$2"
+            shift 2
+            ;;
+        --admin-web-url)
+            [ "$#" -ge 2 ] || die "--admin-web-url requires a URL"
+            ADMIN_WEB_URL="${2%/}"
+            shift 2
+            ;;
         --upgrade)
             UPGRADE=1
             shift
             ;;
         --with-web)
             WITH_WEB=1
+            shift
+            ;;
+        --with-admin-web)
+            WITH_ADMIN_WEB=1
             shift
             ;;
         --with-prune)
@@ -160,6 +218,14 @@ done
 if [ -n "$WEB_PORT" ]; then
     validate_web_port "$WEB_PORT" \
         || die "--web-port must be an integer between 1024 and 65535"
+fi
+if [ -n "$ADMIN_WEB_PORT" ]; then
+    validate_web_port "$ADMIN_WEB_PORT" \
+        || die "--admin-web-port must be an integer between 1024 and 65535"
+fi
+if [ -n "$ADMIN_WEB_URL" ]; then
+    validate_admin_web_url "$ADMIN_WEB_URL" \
+        || die "--admin-web-url must be an https:// host URL (or a loopback http:// URL) without a path, query, or fragment"
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -456,7 +522,7 @@ function restore_service_state() {
 function restore_upgrade_state() {
     local database_url="$1" failed=0 unit name
     log "Restoring the pre-upgrade backup from ${BACKUP_PATH}"
-    systemctl stop tgmo-bot.service tgmo-worker.service tgmo-web.service \
+    systemctl stop tgmo-bot.service tgmo-worker.service tgmo-web.service tgmo-admin-web.service \
         tgmo-prune.timer tgmo-prune.service 2>/dev/null || true
 
     if [ -f "${BACKUP_PATH}/tgmo" ]; then
@@ -505,6 +571,7 @@ function restore_upgrade_state() {
         restore_service_state tgmo-bot.service "$bot_enabled" "$bot_active"
         restore_service_state tgmo-worker.service "$worker_enabled" "$worker_active"
         restore_service_state tgmo-web.service "$web_enabled" "$web_active"
+        restore_service_state tgmo-admin-web.service "$admin_web_enabled" "$admin_web_active"
         restore_service_state tgmo-prune.timer "$prune_enabled" "$prune_active"
     fi
     return "$failed"
@@ -667,11 +734,21 @@ if [ ! -f "$ENV_FILE" ]; then
         done
     fi
 
+    if [ "$WITH_ADMIN_WEB" = "1" ] && [ -z "$ADMIN_WEB_URL" ]; then
+        prompt_admin_web_url
+    fi
+
     set_env_value TELEGRAM_BOT_TOKEN "$bot_token" "$STAGED_ENV"
     set_env_value TGMO_ADMIN_IDS "$admin_ids" "$STAGED_ENV"
     set_env_value DATABASE_URL "$database_url" "$STAGED_ENV"
     if [ -n "$WEB_PORT" ]; then
         set_env_value TGMO_WEB_BIND "127.0.0.1:${WEB_PORT}" "$STAGED_ENV"
+    fi
+    if [ "$WITH_ADMIN_WEB" = "1" ] || [ -n "$ADMIN_WEB_PORT" ]; then
+        set_env_value TGMO_ADMIN_WEB_BIND "127.0.0.1:${ADMIN_WEB_PORT:-8081}" "$STAGED_ENV"
+    fi
+    if [ -n "$ADMIN_WEB_URL" ]; then
+        set_env_value TGMO_ADMIN_WEB_URL "$ADMIN_WEB_URL" "$STAGED_ENV"
     fi
     mv -- "$STAGED_ENV" "$ENV_FILE"
     STAGED_ENV=""
@@ -689,10 +766,20 @@ else
         set_env_value TGMO_WEB_BIND "127.0.0.1:${WEB_PORT}" "$ENV_FILE"
         log "Set TGMO_WEB_BIND=127.0.0.1:${WEB_PORT} in ${ENV_FILE}"
     fi
+    PREVIOUS_ADMIN_WEB_BIND="$(read_env_value TGMO_ADMIN_WEB_BIND "$ENV_FILE" | tr -d '[:space:]')"
+    [ -n "$PREVIOUS_ADMIN_WEB_BIND" ] || PREVIOUS_ADMIN_WEB_BIND="127.0.0.1:8081"
+    if [ -n "$ADMIN_WEB_PORT" ]; then
+        set_env_value TGMO_ADMIN_WEB_BIND "127.0.0.1:${ADMIN_WEB_PORT}" "$ENV_FILE"
+        log "Set TGMO_ADMIN_WEB_BIND=127.0.0.1:${ADMIN_WEB_PORT} in ${ENV_FILE}"
+    fi
 fi
 
 WEB_BIND="$(read_env_value TGMO_WEB_BIND "$ENV_FILE" | tr -d '[:space:]')"
 [ -n "$WEB_BIND" ] || WEB_BIND="127.0.0.1:8080"
+ADMIN_WEB_BIND="$(read_env_value TGMO_ADMIN_WEB_BIND "$ENV_FILE" | tr -d '[:space:]')"
+[ -n "$ADMIN_WEB_BIND" ] || ADMIN_WEB_BIND="127.0.0.1:8081"
+EXISTING_ADMIN_WEB_URL="$(read_env_value TGMO_ADMIN_WEB_URL "$ENV_FILE" | tr -d '[:space:]')"
+[ -n "$ADMIN_WEB_URL" ] || ADMIN_WEB_URL="$EXISTING_ADMIN_WEB_URL"
 validate_env_file
 
 bot_enabled=0
@@ -707,6 +794,10 @@ web_enabled=0
 systemctl is-enabled --quiet tgmo-web.service 2>/dev/null && web_enabled=1 || true
 web_active=0
 systemctl is-active --quiet tgmo-web.service 2>/dev/null && web_active=1 || true
+admin_web_enabled=0
+systemctl is-enabled --quiet tgmo-admin-web.service 2>/dev/null && admin_web_enabled=1 || true
+admin_web_active=0
+systemctl is-active --quiet tgmo-admin-web.service 2>/dev/null && admin_web_active=1 || true
 prune_enabled=0
 systemctl is-enabled --quiet tgmo-prune.timer 2>/dev/null && prune_enabled=1 || true
 prune_active=0
@@ -715,6 +806,10 @@ systemctl is-active --quiet tgmo-prune.timer 2>/dev/null && prune_active=1 || tr
 ENABLE_WEB=0
 if [ "$WITH_WEB" = "1" ] || [ "$web_enabled" = "1" ] || [ "$web_active" = "1" ]; then
     ENABLE_WEB=1
+fi
+ENABLE_ADMIN_WEB=0
+if [ "$WITH_ADMIN_WEB" = "1" ] || [ "$admin_web_enabled" = "1" ] || [ "$admin_web_active" = "1" ]; then
+    ENABLE_ADMIN_WEB=1
 fi
 ENABLE_PRUNE=0
 if [ "$WITH_PRUNE" = "1" ] || [ "$prune_enabled" = "1" ] || [ "$prune_active" = "1" ]; then
@@ -728,6 +823,25 @@ if [ "$ENABLE_WEB" = "1" ]; then
             : # The running tgmo-web.service already owns this loopback port.
         elif port_is_listening "$web_port"; then
             die "Mini App port ${web_port} on 127.0.0.1 is already in use; choose another with --web-port <port> or change TGMO_WEB_BIND in ${ENV_FILE}"
+        fi
+    fi
+fi
+
+if [ "$ENABLE_ADMIN_WEB" = "1" ] && [ -z "$ADMIN_WEB_URL" ]; then
+    prompt_admin_web_url
+fi
+if [ -n "$ADMIN_WEB_URL" ] && [ "$ADMIN_WEB_URL" != "$EXISTING_ADMIN_WEB_URL" ]; then
+    set_env_value TGMO_ADMIN_WEB_URL "$ADMIN_WEB_URL" "$ENV_FILE"
+    log "Set TGMO_ADMIN_WEB_URL=${ADMIN_WEB_URL} in ${ENV_FILE}"
+fi
+if [ "$ENABLE_ADMIN_WEB" = "1" ]; then
+    [ -n "$ADMIN_WEB_URL" ] || die "TGMO_ADMIN_WEB_URL is required to enable tgmo-admin-web.service"
+    admin_web_port="$(loopback_web_port "$ADMIN_WEB_BIND" || true)"
+    if [ -n "$admin_web_port" ] && validate_web_port "$admin_web_port"; then
+        if [ "$admin_web_active" = "1" ] && [ "$PREVIOUS_ADMIN_WEB_BIND" = "$ADMIN_WEB_BIND" ]; then
+            : # The running tgmo-admin-web.service already owns this loopback port.
+        elif port_is_listening "$admin_web_port"; then
+            die "Admin Web port ${admin_web_port} on 127.0.0.1 is already in use; choose another with --admin-web-port <port> or change TGMO_ADMIN_WEB_BIND in ${ENV_FILE}"
         fi
     fi
 fi
@@ -755,7 +869,7 @@ install -m 0644 "${PKG_DIR}"/systemd/*.service "${PKG_DIR}"/systemd/*.timer "$UN
 systemctl daemon-reload
 
 log "Stopping existing TGMO services"
-systemctl stop tgmo-bot.service tgmo-worker.service tgmo-web.service \
+systemctl stop tgmo-bot.service tgmo-worker.service tgmo-web.service tgmo-admin-web.service \
     tgmo-prune.timer tgmo-prune.service
 
 mv -f -- "$NEW_BIN" "$INSTALL_BIN"
@@ -783,6 +897,9 @@ systemctl enable --now tgmo-bot.service tgmo-worker.service
 if [ "$ENABLE_WEB" = "1" ]; then
     systemctl enable --now tgmo-web.service
 fi
+if [ "$ENABLE_ADMIN_WEB" = "1" ]; then
+    systemctl enable --now tgmo-admin-web.service
+fi
 if [ "$ENABLE_PRUNE" = "1" ]; then
     systemctl enable --now tgmo-prune.timer
 fi
@@ -795,6 +912,9 @@ for unit in tgmo-bot.service tgmo-worker.service; do
 done
 if [ "$ENABLE_WEB" = "1" ] && ! systemctl is-active --quiet tgmo-web.service; then
     warn "tgmo-web.service is not active; inspect: journalctl -u tgmo-web.service"
+fi
+if [ "$ENABLE_ADMIN_WEB" = "1" ] && ! systemctl is-active --quiet tgmo-admin-web.service; then
+    warn "tgmo-admin-web.service is not active; inspect: journalctl -u tgmo-admin-web.service"
 fi
 
 log "TGMO ${PKG_VERSION:-} installed"
@@ -809,6 +929,11 @@ if [ "$ENABLE_WEB" = "1" ]; then
     printf 'Mini App web service is enabled; TGMO_WEB_BIND=%s. Set up HTTPS reverse proxy and BotFather before use (docs/operations-m3.md).\n' "$WEB_BIND"
 else
     printf 'Optional Mini App: sudo systemctl enable --now tgmo-web.service\n'
+fi
+if [ "$ENABLE_ADMIN_WEB" = "1" ]; then
+    printf 'Admin Web service is enabled; TGMO_ADMIN_WEB_BIND=%s and TGMO_ADMIN_WEB_URL=%s. Set up its HTTPS reverse proxy; send /admin web in the Bot to get a login link (docs/operations-admin.md).\n' "$ADMIN_WEB_BIND" "$ADMIN_WEB_URL"
+else
+    printf 'Optional Admin Web: sudo systemctl enable --now tgmo-admin-web.service (requires TGMO_ADMIN_WEB_URL)\n'
 fi
 if [ "$ENABLE_PRUNE" = "1" ]; then
     printf 'Daily retention prune timer is enabled.\n'

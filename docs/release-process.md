@@ -35,9 +35,9 @@ perf: 减少状态查询的数据库往返
 3. 创建并推送 tag：
 
    ```bash
-   git tag -a v0.1.3 -m "TGMO v0.1.3"
+   git tag -a v0.1.4 -m "TGMO v0.1.4"
    git push origin main
-   git push origin v0.1.3
+   git push origin v0.1.4
    ```
 
 4. 打开 GitHub Actions 的 `release` 工作流，确认测试、两个架构的构建和 `publish` job 都成功。
@@ -66,7 +66,7 @@ perf: 减少状态查询的数据库往返
 最少检查下载和校验路径：
 
 ```bash
-base=https://github.com/jacob-bytes/tgmo/releases/download/v0.1.3
+base=https://github.com/jacob-bytes/tgmo/releases/download/v0.1.4
 mkdir /tmp/tgmo-release-check
 cd /tmp/tgmo-release-check
 curl -fsSLO "$base/tgmo-linux-x86_64.tar.gz"

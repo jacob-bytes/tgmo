@@ -2,18 +2,20 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use thiserror::Error;
 use url::Url;
 
 use crate::{
     adapters::AdapterRegistry,
+    admin_auth,
     channels::{ChannelVerifier, UnavailableChannelVerifier},
     config::Config,
     domain::SubscriptionTarget,
     http::validate_source_url,
     store::{
-        ChannelBindingSummary, MerchantSummary, QueueStats, SourceSummary, Store, SubscriptionItem,
+        AdminAuditEntry, AdminSession, ChannelBindingSummary, MerchantSummary, QueueStats,
+        SourceSummary, Store, SubscriptionItem,
     },
 };
 
@@ -39,6 +41,14 @@ pub enum ServiceError {
     NotFound(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminWebSession {
+    pub admin_user_id: i64,
+    pub session_token: String,
+    pub csrf_token: String,
+    pub expires_at: DateTime<Utc>,
 }
 
 impl AccountsService {
@@ -625,6 +635,140 @@ impl AccountsService {
     pub async fn admin_queue_stats(&self, actor_user_id: i64) -> Result<QueueStats, ServiceError> {
         self.ensure_admin(actor_user_id)?;
         self.store.queue_stats().await.map_err(Into::into)
+    }
+
+    pub async fn admin_create_web_login(
+        &self,
+        actor_user_id: i64,
+        ttl_seconds: u64,
+        now: DateTime<Utc>,
+    ) -> Result<String, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if !(60..=3_600).contains(&ttl_seconds) {
+            return Err(ServiceError::InvalidInput(
+                "admin login token TTL must be between 60 and 3600 seconds".to_owned(),
+            ));
+        }
+        let ttl_seconds = i64::try_from(ttl_seconds).map_err(|_| {
+            ServiceError::InvalidInput("admin login token TTL is out of range".to_owned())
+        })?;
+        let token = admin_auth::generate_admin_token();
+        self.store
+            .create_admin_login_token(
+                actor_user_id,
+                &admin_auth::hash_admin_token(&token),
+                now,
+                now + Duration::seconds(ttl_seconds),
+            )
+            .await
+            .map_err(ServiceError::Internal)?;
+        Ok(token)
+    }
+
+    pub async fn admin_exchange_web_login(
+        &self,
+        raw_token: &str,
+        session_ttl_seconds: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AdminWebSession>, ServiceError> {
+        if !admin_auth::token_has_expected_shape(raw_token) {
+            return Ok(None);
+        }
+        if !(300..=604_800).contains(&session_ttl_seconds) {
+            return Err(ServiceError::InvalidInput(
+                "admin session TTL must be between 300 and 604800 seconds".to_owned(),
+            ));
+        }
+        let session_ttl_seconds = i64::try_from(session_ttl_seconds).map_err(|_| {
+            ServiceError::InvalidInput("admin session TTL is out of range".to_owned())
+        })?;
+        let Some(admin_user_id) = self
+            .store
+            .consume_admin_login_token(&admin_auth::hash_admin_token(raw_token), now)
+            .await
+            .map_err(ServiceError::Internal)?
+        else {
+            return Ok(None);
+        };
+        if !self.is_admin(admin_user_id) {
+            return Ok(None);
+        }
+        let session_token = admin_auth::generate_admin_token();
+        let csrf_token = admin_auth::generate_admin_token();
+        let expires_at = now + Duration::seconds(session_ttl_seconds);
+        self.store
+            .create_admin_session(
+                admin_user_id,
+                &admin_auth::hash_admin_token(&session_token),
+                &csrf_token,
+                now,
+                expires_at,
+            )
+            .await
+            .map_err(ServiceError::Internal)?;
+        Ok(Some(AdminWebSession {
+            admin_user_id,
+            session_token,
+            csrf_token,
+            expires_at,
+        }))
+    }
+
+    pub async fn admin_restore_web_session(
+        &self,
+        raw_session_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AdminSession>, ServiceError> {
+        if !admin_auth::token_has_expected_shape(raw_session_token) {
+            return Ok(None);
+        }
+        let session_hash = admin_auth::hash_admin_token(raw_session_token);
+        let Some(session) = self
+            .store
+            .admin_session_by_hash(&session_hash, now)
+            .await
+            .map_err(ServiceError::Internal)?
+        else {
+            return Ok(None);
+        };
+        if !self.is_admin(session.admin_user_id) {
+            self.store
+                .delete_admin_session(&session_hash)
+                .await
+                .map_err(ServiceError::Internal)?;
+            return Ok(None);
+        }
+        Ok(Some(session))
+    }
+
+    pub async fn admin_revoke_web_session(
+        &self,
+        raw_session_token: &str,
+    ) -> Result<(), ServiceError> {
+        if admin_auth::token_has_expected_shape(raw_session_token) {
+            self.store
+                .delete_admin_session(&admin_auth::hash_admin_token(raw_session_token))
+                .await
+                .map_err(ServiceError::Internal)?;
+        }
+        Ok(())
+    }
+
+    pub async fn admin_recent_audit(
+        &self,
+        actor_user_id: i64,
+        limit: i64,
+    ) -> Result<Vec<AdminAuditEntry>, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if !(1..=200).contains(&limit) {
+            return Err(ServiceError::InvalidInput(
+                "admin audit limit must be between 1 and 200".to_owned(),
+            ));
+        }
+        self.store
+            .recent_admin_audit(limit)
+            .await
+            .map_err(Into::into)
     }
 }
 

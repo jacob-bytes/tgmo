@@ -1,3 +1,4 @@
+mod admin_web;
 mod bot;
 mod doctor;
 mod metrics;
@@ -36,7 +37,9 @@ enum Command {
     Prune,
     /// Run the optional Telegram Mini App web UI and JSON API.
     Web,
-    /// Check database, migrations, Telegram token, channels, web bind, and env permissions.
+    /// Run the optional desktop Admin Web UI and JSON API.
+    AdminWeb,
+    /// Check database, migrations, Telegram token, channels, web/Admin Web config, and env permissions.
     Doctor,
     /// Print Prometheus metrics for the delivery queue, sources, and channels.
     Metrics,
@@ -85,6 +88,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Web => {
             web::run(store, config).await?;
+        }
+        Command::AdminWeb => {
+            admin_web::run(store, config).await?;
         }
         Command::Doctor => {
             doctor::run(&store, &config).await?;

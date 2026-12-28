@@ -178,6 +178,41 @@ pub async fn run(store: &Store, config: &Config) -> Result<()> {
         }
     }
 
+    match crate::admin_web::admin_web_public_url_from_env() {
+        Ok(Some(url)) => {
+            let admin_bind =
+                env::var("TGMO_ADMIN_WEB_BIND").unwrap_or_else(|_| "127.0.0.1:8081".to_owned());
+            let bind_valid = admin_bind.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.trim().is_empty() && port.parse::<u16>().is_ok_and(|port| port >= 1)
+            });
+            if !bind_valid {
+                println!("[FAIL] TGMO_ADMIN_WEB_BIND is not a host:port address: {admin_bind:?}");
+                failures += 1;
+            } else if !admin_bind
+                .parse::<std::net::SocketAddr>()
+                .map(|address| address.ip().is_loopback())
+                .unwrap_or_else(|_| admin_bind.starts_with("localhost:"))
+                && !url.starts_with("https://")
+            {
+                println!(
+                    "[FAIL] TGMO_ADMIN_WEB_URL must use https when TGMO_ADMIN_WEB_BIND is not loopback"
+                );
+                failures += 1;
+            } else {
+                println!("[OK] Admin Web: {admin_bind} -> {url}");
+            }
+        }
+        Ok(None) => {
+            println!(
+                "[INFO] TGMO_ADMIN_WEB_URL is not set; Admin Web and /admin web are unavailable"
+            );
+        }
+        Err(error) => {
+            println!("[FAIL] TGMO_ADMIN_WEB_URL: {error}");
+            failures += 1;
+        }
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

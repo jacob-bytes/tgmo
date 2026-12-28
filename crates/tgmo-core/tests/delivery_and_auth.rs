@@ -1045,6 +1045,123 @@ async fn migration_status_reports_all_embedded_migrations_applied(pool: PgPool) 
     assert!(status.failed.is_empty());
     assert_eq!(status.applied, status.available);
     assert!(status.available.contains(&20261227000003));
+    assert!(status.available.contains(&20261228000001));
+}
+
+#[sqlx::test]
+async fn admin_web_login_tokens_are_hashed_single_use_and_sessions_are_revocable(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let accounts = AccountsService::new(store, &config);
+    let t0 = now();
+
+    let denied = accounts
+        .admin_create_web_login(1001, 300, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, ServiceError::Unauthorized));
+    let bad_ttl = accounts
+        .admin_create_web_login(ADMIN_ID, 59, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_ttl, ServiceError::InvalidInput(_)));
+
+    let token = accounts
+        .admin_create_web_login(ADMIN_ID, 300, t0)
+        .await
+        .unwrap();
+    assert_eq!(token.len(), 64);
+    let (token_hash, used_at): (Vec<u8>, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT token_hash, used_at FROM admin_login_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token_hash.len(), 32);
+    assert_ne!(token_hash, token.as_bytes());
+    assert!(used_at.is_none());
+
+    let session = accounts
+        .admin_exchange_web_login(&token, 3_600, t0)
+        .await
+        .unwrap()
+        .expect("first exchange must succeed");
+    assert_eq!(session.admin_user_id, ADMIN_ID);
+    assert!(
+        accounts
+            .admin_exchange_web_login(&token, 3_600, t0)
+            .await
+            .unwrap()
+            .is_none(),
+        "a login token must not be reusable"
+    );
+    let session_hash: Vec<u8> =
+        sqlx::query_scalar("SELECT session_hash FROM admin_sessions LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(session_hash.len(), 32);
+    assert_ne!(session_hash, session.session_token.as_bytes());
+    let restored = accounts
+        .admin_restore_web_session(&session.session_token, t0)
+        .await
+        .unwrap()
+        .expect("active session must be restorable");
+    assert_eq!(restored.admin_user_id, ADMIN_ID);
+    assert_eq!(restored.csrf_token, session.csrf_token);
+
+    let removed_admin_config = Config::for_tests("postgres://unused/test");
+    let without_admin = AccountsService::new(Store::new(pool.clone()), &removed_admin_config);
+    assert!(
+        without_admin
+            .admin_restore_web_session(&session.session_token, t0)
+            .await
+            .unwrap()
+            .is_none(),
+        "a session must be rejected after the admin ID is removed"
+    );
+    assert!(
+        accounts
+            .admin_restore_web_session(&session.session_token, t0)
+            .await
+            .unwrap()
+            .is_none(),
+        "rejecting a removed admin must revoke the stored session"
+    );
+
+    let second_token = accounts
+        .admin_create_web_login(ADMIN_ID, 300, t0)
+        .await
+        .unwrap();
+    let second = accounts
+        .admin_exchange_web_login(&second_token, 3_600, t0)
+        .await
+        .unwrap()
+        .expect("second exchange must succeed");
+    accounts
+        .admin_revoke_web_session(&second.session_token)
+        .await
+        .unwrap();
+    assert!(
+        accounts
+            .admin_restore_web_session(&second.session_token, t0)
+            .await
+            .unwrap()
+            .is_none(),
+        "logout must revoke the session"
+    );
+
+    let expired_token = accounts
+        .admin_create_web_login(ADMIN_ID, 60, t0)
+        .await
+        .unwrap();
+    assert!(
+        accounts
+            .admin_exchange_web_login(&expired_token, 3_600, t0 + Duration::seconds(61))
+            .await
+            .unwrap()
+            .is_none(),
+        "an expired login token must be rejected"
+    );
 }
 
 #[sqlx::test]
@@ -1055,6 +1172,8 @@ async fn admin_adds_and_manages_multiple_sources_with_audit(pool: PgPool) {
     let (accounts, first_source) = add_merchant_and_source(&store, &config, t0).await;
     let second_url = "https://merchant.example/store/second";
     let third_url = "https://merchant.example/store/third";
+    let summaries = accounts.admin_source_health(ADMIN_ID).await.unwrap();
+    assert_eq!(summaries[0].url, PAGE_URL);
 
     let denied = accounts
         .admin_add_source(1001, "merchant", second_url, None, t0)

@@ -20,6 +20,7 @@
 tgmo bot       接收 Telegram 更新，处理命令和回调
 tgmo worker    调度抓取、检测状态、发送通知
 tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSON API
+tgmo admin-web 可选：管理员浏览器界面，一次性登录链接、服务器会话与 CSRF
 ```
 
 `tgmo` 是工作名，最终可执行文件名随项目名调整。
@@ -49,9 +50,9 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 
 各角色共享领域模型和存储模块，但作为不同进程运行。不要为了“架构清晰”提前拆成网络微服务。
 
-`tgmo web` 只通过 PostgreSQL 读取目录与订阅，不参与抓取和通知发送；它不改变默认的单 Bot 轮询和单 Notifier 约束。
+`tgmo web` 只通过 PostgreSQL 读取目录与订阅，不参与抓取和通知发送；它不改变默认的单 Bot 轮询和单 Notifier 约束。`tgmo admin-web` 也只读写 PostgreSQL 中的管理配置和会话；只有管理员主动请求 `test_source` 时才会使用与 Worker 相同的受限 HTTP 抓取器做一次预览，不运行定时抓取或通知发送。
 
-生产部署由 systemd 管理同一个二进制的子命令：先运行 `tgmo-migrate.service`，再运行常驻的 `tgmo-bot.service` 和 `tgmo-worker.service`；`tgmo-web.service` 与 `tgmo-prune.timer` 可选。部署细节见 [M1 运行说明](operations-m1.md)。
+生产部署由 systemd 管理同一个二进制的子命令：先运行 `tgmo-migrate.service`，再运行常驻的 `tgmo-bot.service` 和 `tgmo-worker.service`；`tgmo-web.service`、`tgmo-admin-web.service` 与 `tgmo-prune.timer` 可选。部署细节见 [M1 运行说明](operations-m1.md)。
 
 ### 2.1 Bot
 
@@ -102,11 +103,19 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 - 每个 `/api/*` 请求都验证 `X-Telegram-Init-Data` 的 Telegram HMAC 与 `auth_date` 时效；用户身份只取签名数据中的数字用户 ID。`/api/me` 不创建用户，目录和订阅 API 只对已通过 Bot `/start` 注册的用户开放。
 - `web` 提供 `/healthz` 进程存活检查和 `/readyz` PostgreSQL 就绪检查；它们不代表某个商家的数据源健康，后者仍由数据源状态和告警展示。
 - 服务默认只在回环地址提供 HTTP；生产环境必须通过 HTTPS 反向代理暴露给 Telegram。BotFather 的 Mini App/菜单按钮配置是手工运维步骤。
-- 当前不包含 Web 管理后台、高级筛选、Web 端管理员操作或独立推送通道。
+- Mini App 当前不包含 Web 管理后台、高级筛选、Web 端管理员操作或独立推送通道；管理员操作由 Bot 和独立的 `admin-web` 进程提供。
+
+### 2.6.1 Admin Web
+
+- 管理员在 Bot 私聊使用 `/admin web` 获得一次性、短时效的浏览器登录链接；Admin Web 用服务器会话和 CSRF token 管理后续请求，不依赖 Telegram WebView。
+- `admin-web` 与 `web` 分开运行、分开监听和分开 systemd 管理。默认只监听回环地址的独立端口，生产环境通过 HTTPS 反向代理暴露。
+- 管理 API 复用 `AccountsService` 管理员方法和管理员审计；每次请求重新校验数字 Telegram ID，数据库只保存登录/会话 token 的哈希。
+- 首版包含商家/数据源管理、`test_source` 试运行和管理状态查看；不包含频道绑定操作、用户资料、密钥展示或任意 SQL。
+- `test_source` 的网络请求与 Worker 使用相同的 HttpFetcher 约束；它只是管理员请求的只读预览，不改变调度、库存状态、事件或投递。
 
 ### 2.7 部署形态
 
-- 生产部署以 systemd 管理同一个 `tgmo` 二进制的子命令：`tgmo-migrate.service` 先以 oneshot 方式执行迁移，`tgmo-bot.service` 和 `tgmo-worker.service` 常驻，`tgmo-web.service` 与 `tgmo-prune.timer` 可选。
+- 生产部署以 systemd 管理同一个 `tgmo` 二进制的子命令：`tgmo-migrate.service` 先以 oneshot 方式执行迁移，`tgmo-bot.service` 和 `tgmo-worker.service` 常驻，`tgmo-web.service`、`tgmo-admin-web.service` 与 `tgmo-prune.timer` 可选。
 - 配置由权限受限的 `/etc/tgmo/tgmo.env` 通过 systemd `EnvironmentFile` 注入；PostgreSQL 由主机或外部服务提供，不由仓库的部署单元安装。
 - 仓库当前只提供二进制 + systemd 部署，不提供容器镜像或 Compose 文件；该决定见 [ADR 0007](adr/0007-binary-systemd-deployment.md)。
 - 发布由 tag 触发 GitHub Actions：产出 Linux `x86_64`/`aarch64` 二进制、systemd 单元、`SHA256SUMS` 和 `install.sh`。安装脚本复用同一 systemd 单元和 env 约定，不改变组件边界；细节见 [ADR 0008](adr/0008-github-release-install.md) 和 [发布流程](release-process.md)。
@@ -114,7 +123,7 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 
 ## 3. 端到端数据流
 
-1. 管理员配置商家及数据源，Bot 写入配置；普通用户不能修改商家。
+1. 管理员通过 Bot 或 Admin Web 配置商家及数据源，写入同一套配置和审计；普通用户不能修改商家。
 2. 调度器领取到期数据源，Worker 在事务外抓取。
 3. 适配器将响应解析为统一商品观测；无法解析时产生错误或未知观测，不伪造库存状态。
 4. Detector 比较已确认状态，按基线与冷却规则决定是否生成补货事件。
@@ -146,6 +155,7 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 | INV-14 | 频道只有在 Telegram 验证其为频道且 Bot 可发帖后才能写入绑定；验证失败不能留下频道或绑定；失权后必须暂停频道并取消其待发送投递。 |
 | INV-15 | 补货通知和管理员告警都只能通过持久队列和同一个有限执行器发送；告警失败不能产生递归告警，管理员操作必须审计。 |
 | INV-16 | Mini App 的每个 API 请求都必须验证 Telegram `initData` 的签名与时效；未注册用户不能读取目录或管理订阅；Web 进程不抓取、不发送通知。 |
+| INV-17 | Admin Web 使用独立的一次性 Bot 登录链接和服务器会话，每个管理请求重新校验管理员 ID，写操作要求 CSRF；它不暴露用户资料、密钥或任意 SQL，并复用 service 校验与审计。 |
 
 ## 5. 失败处理
 
@@ -170,7 +180,7 @@ tgmo web       可选：内置 Telegram Mini App 用户端、静态资源与 JSO
 - **更多商家/页面：** 增加 Worker 或抓取实例，并共享同一 PostgreSQL；必须保留每数据源单飞、每域名的并发限制。
 - **通知队列需要水平扩展：** 先实现共享全局限速与单活跃轮询约束，再引入 Redis 等共享状态；不能简单多开进程或 Bot Token。
 - **启用浏览器抓取：** 独立 Worker 进程（可使用单独的 systemd 单元或主机），独立资源限制，不改变通知进程的可靠性预算。
-- **界面扩展：** Mini App 已作为独立 `web` 进程实现；后续若增加管理后台，应同样复用领域/存储层，不复制业务规则，也不把抓取或发送放进 Web 请求路径。
+- **界面扩展：** Mini App 已作为独立 `web` 进程实现，管理后台作为独立 `admin-web` 进程实现；两者复用领域/存储层，不复制业务规则。`admin-web` 只在管理员主动 `test_source` 请求中抓取，定时抓取和通知发送仍只属于 Worker。
 
 ## 7. 可观测性
 

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TGMO Admin · 登录</title>
+    <link rel="stylesheet" href="/admin.css" />
+    <script src="/login.js" defer></script>
+  </head>
+  <body class="login-page">
+    <main class="login-card">
+      <p class="eyebrow">TGMO</p>
+      <h1>管理员登录</h1>
+      <p id="login-status" class="login-status" role="status">正在验证登录链接…</p>
+      <div class="login-help">
+        <p>请在 Telegram 中私聊 TGMO Bot，发送：</p>
+        <pre><code>/admin web</code></pre>
+        <p>Bot 会返回一个短时效、只能使用一次的链接。链接过期后重新发送命令即可。</p>
+        <p class="muted">登录链接只在当前浏览器兑换为管理员会话；不要转发给其他人。</p>
+      </div>
+    </main>
+  </body>
+</html>

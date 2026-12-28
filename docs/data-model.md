@@ -7,6 +7,8 @@
 > 落地说明（M3，2026-12-27）：Mini App 用户端不新增表或迁移。它读取现有商家、数据源、商品和库存状态，读写现有 `subscriptions`，不建立独立的 Mini App 身份、会话或订阅副本；用户注册仍由 Bot `/start` 完成。
 >
 > 落地说明（后续开发）：新增 `offer_history` 迁移，为 Mini App 商品时间线记录权威数据源的已确认库存状态和 `price_text` 变化；它不改变事件、订阅和投递语义。
+>
+> 落地说明（2026-12-28）：新增 Admin Web 的一次性登录 token 和管理员会话表 `admin_login_tokens`、`admin_sessions`；token 只保存哈希，管理员身份仍来自配置中的数字 Telegram ID。详见第 2.11 节。
 
 ## 1. 建模原则
 
@@ -239,6 +241,30 @@
 - 告警和订阅者投递共用同一个单实例发送器及全局/单聊限速；在 Worker 循环中优先处理告警。
 - 数据源连续失败阈值、解析降级进入/退出、频道失权和投递死信都有告警去重或聚合规则，避免每个轮询周期重复提醒。连续失败告警的入队去重键使用数据源 ID 与最近成功时间：同一次失败连击内即使健康在 `degraded` 与 `blocked` 间变化也只提醒一次，成功恢复后下一段失败才使用新键。
 - 频道不可发布的当前投递记录为 dead，其余待发送频道投递被取消；这类失败由 `channel_unavailable` 告警覆盖，避免重复死信告警。
+
+### 2.11 Admin Web 登录 token 与会话 `admin_login_tokens` / `admin_sessions`
+
+Admin Web 不建立独立管理员身份，只把配置中的数字 Telegram 管理员 ID 换成浏览器会话：
+
+| 表 | 字段 | 含义与约束 |
+|---|---|---|
+| `admin_login_tokens` | id | 内部标识 |
+| | admin_user_id | 必须是配置中的管理员数字 Telegram ID；不是用户外键 |
+| | token_hash | 一次性登录 token 的 SHA-256 哈希，唯一；原始 token 不落库 |
+| | created_at / expires_at / used_at | 创建、绝对过期和一次性消费时间；过期或已用 token 不能再次兑换 |
+| `admin_sessions` | id | 内部标识 |
+| | admin_user_id | 会话所属管理员数字 Telegram ID |
+| | session_hash | 浏览器会话 token 的 SHA-256 哈希，唯一；原始会话 token 只存在于 HttpOnly Cookie |
+| | csrf_token | 与该会话绑定、用于写操作校验的随机 token |
+| | created_at / expires_at | 会话创建和绝对过期时间 |
+
+约束：
+
+- 登录 token 默认 5 分钟过期、只能使用一次；创建时清理过期记录，数据库不保存明文 token。
+- 管理员会话默认 8 小时绝对过期；每个管理请求都从 Cookie 解析原始 token，哈希后查表，并重新确认 `admin_user_id` 仍在 `TGMO_ADMIN_IDS` 中。
+- 注销删除当前会话记录并清除 Cookie；管理员从配置中移除后，既有会话不能再访问管理 API。
+- Admin Web 不读取用户私聊内容，不保存 Telegram 用户资料副本，也不在数据库中保存 Bot Token、数据库连接串或密钥。
+- `tgmo prune` 当前不删除这两张表；过期会话和登录 token 在后续登录/创建时清理，长期运行应结合会话量和保留策略评估。
 
 ## 3. 目的地与身份
 

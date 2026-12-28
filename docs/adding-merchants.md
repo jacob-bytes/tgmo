@@ -1,6 +1,6 @@
 # 添加商家与数据源
 
-本文说明管理员如何接入一个受支持的 WHMCS 商品列表页面。命令入口在 Telegram Bot 私聊中，当前只支持 `whmcs` 适配器。
+本文说明管理员如何接入一个受支持的 WHMCS 商品列表页面。入口可以是 Telegram Bot 私聊，也可以是可选桌面 Admin Web；两者共用同一套校验和审计。当前只支持 `whmcs` 适配器。Admin Web 的部署和登录方式见 [Admin Web 运行说明](operations-admin.md)。
 
 ## 1. 前置条件
 
@@ -23,6 +23,8 @@
 ```text
 /admin add_whmcs kumo https://shop.example.com/store Kumo Cloud
 ```
+
+在 Admin Web 中也可以使用同一组表单字段添加商家：先“试运行解析”查看商品和警告，再点击“添加商家”。页面不会绕过 URL、SSRF、slug 或管理员权限校验。
 
 其中：
 

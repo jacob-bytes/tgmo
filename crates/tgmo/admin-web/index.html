@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TGMO Admin</title>
+    <link rel="stylesheet" href="/admin.css" />
+    <script src="/admin.js" defer></script>
+  </head>
+  <body class="admin-page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">TG</span>
+        <span>TGMO <small>Admin</small></span>
+      </div>
+      <div class="topbar-actions">
+        <span id="admin-identity" class="identity">正在验证会话…</span>
+        <button id="refresh-button" class="btn btn-quiet" type="button">刷新</button>
+        <button id="logout-button" class="btn btn-danger" type="button">退出</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <div id="global-message" class="notice" role="alert" hidden></div>
+
+      <section id="summary" class="summary-grid" aria-label="管理概览">
+        <article class="stat-card">
+          <span>商家</span>
+          <strong id="stat-merchants">—</strong>
+        </article>
+        <article class="stat-card">
+          <span>数据源</span>
+          <strong id="stat-sources">—</strong>
+        </article>
+        <article class="stat-card">
+          <span>异常数据源</span>
+          <strong id="stat-source-alerts">—</strong>
+        </article>
+        <article class="stat-card">
+          <span>待发送 / 死信</span>
+          <strong id="stat-queue">—</strong>
+        </article>
+        <article class="stat-card">
+          <span>频道绑定</span>
+          <strong id="stat-channels">—</strong>
+        </article>
+      </section>
+
+      <section class="panel" aria-labelledby="add-merchant-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">ONBOARDING</p>
+            <h2 id="add-merchant-title">添加商家</h2>
+          </div>
+          <p class="panel-hint">只支持当前已实现的 WHMCS 商品列表适配器。</p>
+        </div>
+        <form id="merchant-form" class="form-grid">
+          <label>
+            <span>slug</span>
+            <input name="slug" type="text" required maxlength="63" placeholder="例如 kumo" autocomplete="off" />
+          </label>
+          <label>
+            <span>显示名称</span>
+            <input name="name" type="text" required maxlength="200" placeholder="例如 Kumo Cloud" autocomplete="off" />
+          </label>
+          <label class="form-wide">
+            <span>数据源 URL</span>
+            <input name="url" type="url" required maxlength="2048" placeholder="https://shop.example.com/store" autocomplete="off" />
+          </label>
+          <label>
+            <span>初始数据源标签 <small>可选</small></span>
+            <input name="label" type="text" maxlength="200" placeholder="主商品列表" autocomplete="off" />
+          </label>
+          <div class="form-actions form-wide">
+            <button class="btn btn-primary" type="submit">添加商家</button>
+            <button id="preview-button" class="btn btn-secondary" type="button">先试运行解析</button>
+          </div>
+        </form>
+        <div id="preview" class="preview" hidden></div>
+      </section>
+
+      <section class="panel" aria-labelledby="merchants-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">CATALOG</p>
+            <h2 id="merchants-title">商家</h2>
+          </div>
+          <p id="merchants-note" class="panel-hint"></p>
+        </div>
+        <div id="merchants" class="card-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="sources-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">MONITORING</p>
+            <h2 id="sources-title">数据源</h2>
+          </div>
+          <p id="sources-note" class="panel-hint"></p>
+        </div>
+        <form id="source-form" class="inline-form">
+          <label>
+            <span>商家</span>
+            <select name="slug" required></select>
+          </label>
+          <label class="inline-url">
+            <span>新增数据源 URL</span>
+            <input name="url" type="url" required maxlength="2048" placeholder="https://shop.example.com/store" autocomplete="off" />
+          </label>
+          <label>
+            <span>标签</span>
+            <input name="label" type="text" maxlength="200" placeholder="可选" autocomplete="off" />
+          </label>
+          <div class="form-actions">
+            <button class="btn btn-primary" type="submit">添加数据源</button>
+          </div>
+        </form>
+        <div id="sources" class="card-list"></div>
+      </section>
+
+      <section class="panel split-panel">
+        <div>
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">TELEGRAM</p>
+              <h2>频道绑定</h2>
+            </div>
+          </div>
+          <div id="channels" class="compact-list"></div>
+        </div>
+        <div>
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">QUEUE</p>
+              <h2>投递队列</h2>
+            </div>
+          </div>
+          <div id="queue" class="compact-list"></div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="audit-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">AUDIT</p>
+            <h2 id="audit-title">最近管理员操作</h2>
+          </div>
+          <p class="panel-hint">最多显示最近 50 条记录。</p>
+        </div>
+        <div id="audit" class="compact-list"></div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

@@ -185,6 +185,7 @@ M1 中已有的以下语义在 M2 保持不变：
 /admin sources [页码]
 /admin status
 /admin test_source <url>
+/admin web
 /admin channels [页码]
 /admin bind_channel <频道数字ID> <merchant|category|offer> <目标ID>
 /admin unbind <绑定ID>
@@ -192,7 +193,7 @@ M1 中已有的以下语义在 M2 保持不变：
 /admin queue
 ```
 
-`/admin queue` 现在同时显示普通投递和 `admin_alerts` 的待发送、发送中、死信数量。`/admin status` 汇总商家、数据源健康、队列和频道绑定；`/admin test_source <url>` 只试运行 WHMCS 解析，不写入数据库。`/admin merchants`、`/admin sources` 和 `/admin channels` 每页分别显示 30、20、20 条，可附加页码；超出末页会显示实际末页，并在有下一页时给出可直接发送的分页命令。
+`/admin queue` 现在同时显示普通投递和 `admin_alerts` 的待发送、发送中、死信数量。`/admin status` 汇总商家、数据源健康、队列和频道绑定；`/admin test_source <url>` 只试运行 WHMCS 解析，不写入数据库。`/admin merchants`、`/admin sources` 和 `/admin channels` 每页分别显示 30、20、20 条，可附加页码；超出末页会显示实际末页，并在有下一页时给出可直接发送的分页命令。`/admin web` 在配置了 `TGMO_ADMIN_WEB_URL` 时生成一次性登录链接；Admin Web 的部署与权限说明见 [operations-admin.md](operations-admin.md)。
 
 ## 7. 测试与验证
 
@@ -205,7 +206,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 ```
 
-M2 当时 57 项测试通过，另有 1 项 ignored live smoke test。M3 和后续开发后当前共 100 项通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。与 M2 直接相关的覆盖：
+M2 当时 57 项测试通过，另有 1 项 ignored live smoke test。M3、Admin Web 和后续开发后当前共 108 项通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。与 M2 直接相关的覆盖：
 
 - 频道验证、管理员鉴权、重复绑定、解绑；
 - 同频道多层级绑定但每事件只发一次；
@@ -239,7 +240,7 @@ cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
 
 - 真实 Telegram 端到端未自动验证；尤其是频道权限验证和频道错误类型映射，需要在使用真实 Token 时手工确认。
 - 许可证尚未决定，因此仍不能公开宣称项目已采用某一许可证或开始接受外部代码贡献。
-- 管理入口仍是 Bot 命令，没有 Web 管理后台；Mini App 用户端在 M3 加入，但不能执行管理员操作，见 [operations-m3.md](operations-m3.md)。
+- 管理员入口包括 Bot 管理员命令和后续加入的独立 Admin Web；Mini App 用户端在 M3 加入，但不能执行管理员操作，见 [operations-m3.md](operations-m3.md) 和 [operations-admin.md](operations-admin.md)。
 - 管理员已可管理多个数据源、启停数据源、修改间隔/URL 和带确认删除；配置每管理员告警偏好、自定义适配器参数等仍需后续版本或受审计的管理脚本。
 - 只支持普通 HTTP/HTML 适配器；Cloudflare 挑战页不会尝试绕过。
 - 不支持多租户、付费广播或多 Bot Token；扩展发送实例前必须先设计分布式全局限速和更新领取互斥。

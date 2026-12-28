@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-for function_name in installed_version validate_semver_version version_is_newer validate_web_port loopback_web_port; do
+for function_name in installed_version validate_semver_version version_is_newer validate_web_port validate_admin_web_url loopback_web_port; do
     definition="$(sed -n "/^function ${function_name}()/,/^}/p" "${ROOT}/install.sh")"
     if [ -z "$definition" ]; then
         echo "ERROR: function ${function_name} not found in install.sh" >&2
@@ -74,6 +74,22 @@ function assert_invalid_web_port() {
     fi
 }
 
+function assert_valid_admin_web_url() {
+    if validate_admin_web_url "$1"; then
+        pass
+    else
+        fail "expected ${1} to be a valid Admin Web URL"
+    fi
+}
+
+function assert_invalid_admin_web_url() {
+    if validate_admin_web_url "$1"; then
+        fail "expected ${1} to be rejected as an Admin Web URL"
+    else
+        pass
+    fi
+}
+
 assert_newer "0.1.0" "v0.1.1"
 assert_newer "0.1.1" "v0.2.0"
 assert_newer "0.1.1" "v1.0.0"
@@ -127,6 +143,17 @@ else
     pass
 fi
 
+assert_valid_admin_web_url "https://admin.example.com"
+assert_valid_admin_web_url "https://admin.example.com/"
+assert_valid_admin_web_url "http://127.0.0.1:8081"
+assert_valid_admin_web_url "http://localhost:8081"
+assert_valid_admin_web_url "http://[::1]:8081"
+assert_invalid_admin_web_url "http://admin.example.com"
+assert_invalid_admin_web_url "https://admin.example.com/base"
+assert_invalid_admin_web_url "https://user:pass@admin.example.com"
+assert_invalid_admin_web_url "https://admin.example.com?x=1"
+assert_invalid_admin_web_url "javascript:alert(1)"
+
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "$tmp_dir"' EXIT
 cat > "${tmp_dir}/tgmo" <<'EOF'
@@ -152,6 +179,13 @@ if grep -q -- '--web-port' <<< "$help_output"; then
 else
     fail "install.sh --help does not document --web-port"
 fi
+for flag in --with-admin-web --admin-web-port --admin-web-url; do
+    if grep -q -- "$flag" <<< "$help_output"; then
+        pass
+    else
+        fail "install.sh --help does not document ${flag}"
+    fi
+done
 
 if [ "$failures" -ne 0 ]; then
     echo "${failures} of ${checks} checks failed" >&2

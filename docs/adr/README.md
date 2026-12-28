@@ -13,5 +13,6 @@
 | [0007](0007-binary-systemd-deployment.md) | 采用单二进制 + systemd 部署，暂不提供容器部署 | 已接受 |
 | [0008](0008-github-release-install.md) | 用 GitHub Release 发布 Linux 二进制并提供 systemd 一键安装脚本 | 已接受 |
 | [0009](0009-telegram-web-iframe.md) | 允许 Telegram Web 通过 iframe 嵌入 Mini App | 已接受 |
+| [0010](0010-admin-web.md) | 独立 Admin Web 进程，使用 Bot 一次性登录链接与服务器会话 | 已接受 |
 
 待决定事项见 [open-questions.md](../open-questions.md)，不属于已接受决策。

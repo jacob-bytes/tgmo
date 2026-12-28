@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod adapters;
+pub mod admin_auth;
 pub mod channels;
 pub mod config;
 pub mod domain;

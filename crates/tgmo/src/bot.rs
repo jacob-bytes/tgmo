@@ -66,6 +66,7 @@ const ADMIN_HELP: &str = "\
 /admin queue
 /admin status
 /admin test_source <url>
+/admin web — 生成一次性 Admin Web 浏览器登录链接
 /admin bind_channel <频道数字ID> <merchant|category|offer> <目标ID>
 /admin unbind <绑定ID>
 /admin channels [页码]
@@ -81,6 +82,8 @@ struct AppState {
     accounts: AccountsService,
     bot_username: Option<String>,
     source_fetcher: Arc<HttpFetcher>,
+    admin_web_url: Option<String>,
+    admin_login_ttl_seconds: u64,
     message_gate: UpdateRateGate,
     callback_gate: UpdateRateGate,
 }
@@ -178,11 +181,15 @@ pub async fn run(
     let source_fetcher = Arc::new(HttpFetcher::new(fetch_config.clone())?);
     let accounts =
         accounts.with_channel_verifier(Arc::new(TeloxideChannelVerifier::new(bot.clone(), me.id)));
+    let admin_web_url = crate::admin_web::admin_web_public_url_from_env()?;
+    let admin_login_ttl_seconds = crate::admin_web::admin_login_ttl_from_env()?;
 
     let state = Arc::new(AppState {
         accounts,
         bot_username: me.username.clone(),
         source_fetcher,
+        admin_web_url,
+        admin_login_ttl_seconds,
         message_gate: UpdateRateGate::new(Duration::from_millis(500)),
         callback_gate: UpdateRateGate::new(Duration::from_millis(250)),
     });
@@ -817,6 +824,42 @@ async fn handle_admin(
                 }
             }
         }
+        "web" => {
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, "web").await?;
+                return Ok(());
+            }
+            let Some(base_url) = state.admin_web_url.as_deref() else {
+                send_plain(
+                    bot,
+                    chat_id,
+                    "Admin Web 未启用：请在 /etc/tgmo/tgmo.env 中设置 TGMO_ADMIN_WEB_URL，然后重启 tgmo-bot.service。",
+                )
+                .await?;
+                return Ok(());
+            };
+            match state
+                .accounts
+                .admin_create_web_login(actor_user_id, state.admin_login_ttl_seconds, Utc::now())
+                .await
+            {
+                Ok(token) => {
+                    let url = crate::admin_web::login_url(base_url, &token);
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!(
+                            "Admin Web 一次性登录链接（{} 秒内有效，只能使用一次）：\n{}\n\n如果链接过期，请重新发送 /admin web。",
+                            state.admin_login_ttl_seconds, url
+                        ),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
         "queue" => match state.accounts.admin_queue_stats(actor_user_id).await {
             Ok(stats) => {
                 let oldest = stats
@@ -862,6 +905,7 @@ async fn send_admin_usage(bot: &Bot, chat_id: ChatId, subcommand: &str) -> Handl
         "source_remove" => "用法：/admin source_remove <数据源ID> confirm",
         "merchant_remove" => "用法：/admin merchant_remove <商家slug> confirm",
         "test_source" => "用法：/admin test_source <url>",
+        "web" => "用法：/admin web",
         "merchants" => "用法：/admin merchants [页码]",
         "sources" => "用法：/admin sources [页码]",
         "channels" => "用法：/admin channels [页码]",
@@ -2005,6 +2049,7 @@ mod tests {
                 id,
                 merchant_id: id,
                 merchant_name: format!("Merchant {id}"),
+                url: format!("https://merchant.example/source-{id}"),
                 label: format!("label-{id}"),
                 interval_seconds: 300,
                 jitter_seconds: 30,

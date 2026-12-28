@@ -298,6 +298,7 @@ pub struct SourceSummary {
     pub id: i64,
     pub merchant_id: i64,
     pub merchant_name: String,
+    pub url: String,
     pub label: String,
     pub interval_seconds: i32,
     pub jitter_seconds: i32,
@@ -319,6 +320,25 @@ pub struct QueueStats {
     pub admin_alerts_sending: i64,
     pub admin_alerts_dead: i64,
     pub oldest_pending_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AdminSession {
+    pub id: i64,
+    pub admin_user_id: i64,
+    pub csrf_token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AdminAuditEntry {
+    pub id: i64,
+    pub admin_user_id: i64,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub details: Value,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -1748,7 +1768,7 @@ impl Store {
         sqlx::query_as::<_, SourceSummary>(
             r#"
             SELECT
-                s.id, s.merchant_id, m.name AS merchant_name, s.label,
+                s.id, s.merchant_id, m.name AS merchant_name, s.url, s.label,
                 s.interval_seconds, s.jitter_seconds,
                 s.health, s.enabled, s.last_attempt_at, s.last_success_at,
                 s.consecutive_failures, s.last_error_kind
@@ -2323,6 +2343,143 @@ impl Store {
         .fetch_one(&self.pool)
         .await
         .context("reading delivery queue stats")
+    }
+
+    async fn prune_expired_admin_auth(&self, now: DateTime<Utc>) -> Result<()> {
+        sqlx::query("DELETE FROM admin_login_tokens WHERE expires_at <= $1 OR used_at IS NOT NULL")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .context("pruning expired admin login tokens")?;
+        sqlx::query("DELETE FROM admin_sessions WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .context("pruning expired admin sessions")?;
+        Ok(())
+    }
+
+    pub async fn create_admin_login_token(
+        &self,
+        admin_user_id: i64,
+        token_hash: &[u8],
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.prune_expired_admin_auth(now).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO admin_login_tokens (
+                admin_user_id, token_hash, created_at, expires_at
+            )
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(admin_user_id)
+        .bind(token_hash)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .context("creating admin login token")?;
+        Ok(())
+    }
+
+    /// Atomically consume a login token. A token that is expired, already used,
+    /// or unknown returns `None`.
+    pub async fn consume_admin_login_token(
+        &self,
+        token_hash: &[u8],
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        sqlx::query_scalar::<_, i64>(
+            r#"
+            UPDATE admin_login_tokens
+            SET used_at = $2
+            WHERE token_hash = $1
+              AND used_at IS NULL
+              AND expires_at > $2
+            RETURNING admin_user_id
+            "#,
+        )
+        .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .context("consuming admin login token")
+    }
+
+    pub async fn create_admin_session(
+        &self,
+        admin_user_id: i64,
+        session_hash: &[u8],
+        csrf_token: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<i64> {
+        self.prune_expired_admin_auth(now).await?;
+        sqlx::query_scalar::<_, i64>(
+            r#"
+            INSERT INTO admin_sessions (
+                admin_user_id, session_hash, csrf_token, created_at, expires_at
+            )
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id
+            "#,
+        )
+        .bind(admin_user_id)
+        .bind(session_hash)
+        .bind(csrf_token)
+        .bind(now)
+        .bind(expires_at)
+        .fetch_one(&self.pool)
+        .await
+        .context("creating admin session")
+    }
+
+    pub async fn admin_session_by_hash(
+        &self,
+        session_hash: &[u8],
+        now: DateTime<Utc>,
+    ) -> Result<Option<AdminSession>> {
+        sqlx::query_as::<_, AdminSession>(
+            r#"
+            SELECT id, admin_user_id, csrf_token, expires_at
+            FROM admin_sessions
+            WHERE session_hash = $1
+              AND expires_at > $2
+            "#,
+        )
+        .bind(session_hash)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading admin session")
+    }
+
+    pub async fn delete_admin_session(&self, session_hash: &[u8]) -> Result<bool> {
+        let deleted = sqlx::query("DELETE FROM admin_sessions WHERE session_hash = $1")
+            .bind(session_hash)
+            .execute(&self.pool)
+            .await
+            .context("revoking admin session")?
+            .rows_affected();
+        Ok(deleted > 0)
+    }
+
+    pub async fn recent_admin_audit(&self, limit: i64) -> Result<Vec<AdminAuditEntry>> {
+        sqlx::query_as::<_, AdminAuditEntry>(
+            r#"
+            SELECT id, admin_user_id, action, target_type, target_id, details, created_at
+            FROM admin_audit
+            ORDER BY created_at DESC, id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("reading recent admin audit")
     }
 
     /// Remove terminal delivery/alert history and old administrator audit rows
