@@ -12,6 +12,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Audit Rust dependencies
+        run: cargo audit
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -34,11 +45,37 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm run test:web
+      - name: Generate SBOM
+        run: |
+          python3 scripts/generate-sbom.py /tmp/tgmo-sbom.cdx.json
+          python3 -m json.tool /tmp/tgmo-sbom.cdx.json >/dev/null
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning install.sh tests/*.sh scripts/*.sh
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache: false
+      - name: Actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint"
       - name: Check installer script and upgrade version rules
         run: |
           bash -n install.sh
+          bash -n scripts/release-changes.sh
           ./install.sh --help >/dev/null
           bash tests/install_version_compare.sh
+          bash tests/install_upgrade_backup.sh
+          bash tests/release_changes_prefix.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

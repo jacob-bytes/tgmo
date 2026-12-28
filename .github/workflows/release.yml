@@ -31,11 +31,33 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm run test:web
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning install.sh tests/*.sh scripts/*.sh
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache: false
+      - name: Actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint"
       - name: Check installer script and upgrade version rules
         run: |
           bash -n install.sh
+          bash -n scripts/release-changes.sh
           ./install.sh --help >/dev/null
           bash tests/install_version_compare.sh
+          bash tests/install_upgrade_backup.sh
+          bash tests/release_changes_prefix.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -107,20 +129,34 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Generate SBOM
+        run: python3 scripts/generate-sbom.py dist/sbom.cdx.json
       - name: Prepare checksums
         shell: bash
         run: |
           set -euo pipefail
           cp install.sh dist/install.sh
           cd dist
-          sha256sum tgmo-linux-x86_64.tar.gz tgmo-linux-aarch64.tar.gz install.sh > SHA256SUMS
+          sha256sum tgmo-linux-x86_64.tar.gz tgmo-linux-aarch64.tar.gz install.sh sbom.cdx.json > SHA256SUMS
           cat SHA256SUMS
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/tgmo-linux-x86_64.tar.gz
+            dist/tgmo-linux-aarch64.tar.gz
+            dist/install.sh
+            dist/sbom.cdx.json
       - name: Write release notes
         shell: bash
         env:
@@ -128,16 +164,23 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          previous_tag="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          bash scripts/release-changes.sh "$previous_tag" "$TAG" > release-changes.md
           cat > release-notes.md <<'EOF'
           ## TGMO __TAG__
 
           **Development preview.** This release is for environment validation, not the public MVP. Real Telegram end-to-end validation and license selection are still outstanding.
+
+          ### Changes
+
+          __CHANGES__
 
           ### Assets
 
           - `tgmo-linux-x86_64.tar.gz` — x86_64 Linux, built on Ubuntu 22.04 (glibc 2.35+)
           - `tgmo-linux-aarch64.tar.gz` — aarch64 Linux, built on Ubuntu 22.04 (glibc 2.35+)
           - `install.sh` — one-click installer
+          - `sbom.cdx.json` — CycloneDX 1.5 software bill of materials
           - `SHA256SUMS` — SHA-256 checksums for the assets above
 
           ### Install
@@ -158,14 +201,22 @@ jobs:
           sudo bash /tmp/tgmo-install.sh --upgrade --version __TAG__
           ```
 
-          Optional flags: `--with-web` (Mini App) and `--with-prune` (daily cleanup timer).
+          Optional flags: `--with-web` (Mini App), `--web-port <port>` (Mini App loopback port, default 8080), and `--with-prune` (daily cleanup timer).
 
           The installer verifies SHA256SUMS, configures `/etc/tgmo/tgmo.env` when missing, installs the systemd units, runs database migrations, and starts the core services. See [M1 operations](https://github.com/__REPO__/blob/__TAG__/docs/operations-m1.md) for manual installation, upgrade, and troubleshooting.
 
           PostgreSQL is not installed by the package. License selection is still pending.
           EOF
-          sed -e "s|__TAG__|${TAG}|g" -e "s|__REPO__|${REPO}|g" release-notes.md > release-notes.tmp
-          mv release-notes.tmp release-notes.md
+          awk -v changefile=release-changes.md '
+            /__CHANGES__/ {
+              while ((getline line < changefile) > 0) print line
+              close(changefile)
+              next
+            }
+            { print }
+          ' release-notes.md > release-notes.tmp
+          sed -e "s|__TAG__|${TAG}|g" -e "s|__REPO__|${REPO}|g" release-notes.tmp > release-notes.final
+          mv release-notes.final release-notes.md
       - name: Create or update GitHub Release
         shell: bash
         env:
@@ -177,6 +228,7 @@ jobs:
             dist/tgmo-linux-x86_64.tar.gz
             dist/tgmo-linux-aarch64.tar.gz
             dist/install.sh
+            dist/sbom.cdx.json
             dist/SHA256SUMS
           )
           prerelease=()

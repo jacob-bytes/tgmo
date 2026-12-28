@@ -1,0 +1,10 @@
+# These advisories are present in Cargo.lock only through optional features
+# that TGMO does not enable. `cargo tree -i <crate>` does not reach them for the
+# workspace dependency graph. Re-evaluate these exceptions whenever sqlx or
+# teloxide features change.
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0459", # libsqlite3-sys via optional sqlx-sqlite
+  "RUSTSEC-2023-0071", # rsa via optional sqlx-mysql
+  "RUSTSEC-2026-0009", # time via optional serde_with time feature
+]
