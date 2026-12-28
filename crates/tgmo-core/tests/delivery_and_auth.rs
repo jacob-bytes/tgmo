@@ -19,7 +19,8 @@ use tgmo_core::{
     http::{FetchError, FetchedPage, PageFetcher},
     monitor::Monitor,
     notify::{
-        AlertOutcome, DeliveryError, DeliveryOutcome, DeliveryWorker, MessageSender, SendError,
+        AlertOutcome, DeliveryButton, DeliveryError, DeliveryOutcome, DeliveryWorker,
+        MessageSender, SendError,
     },
     store::Store,
 };
@@ -61,7 +62,7 @@ impl PageFetcher for FakeFetcher {
 
 struct FakeSender {
     replies: Mutex<VecDeque<Result<i64, SendError>>>,
-    calls: Mutex<Vec<(i64, String)>>,
+    calls: Mutex<Vec<(i64, String, Option<DeliveryButton>)>>,
 }
 
 impl FakeSender {
@@ -120,7 +121,19 @@ impl ChannelVerifier for FakeVerifier {
 #[async_trait]
 impl MessageSender for FakeSender {
     async fn send_html(&self, chat_id: i64, html: &str) -> Result<i64, SendError> {
-        self.calls.lock().unwrap().push((chat_id, html.to_owned()));
+        self.send_delivery(chat_id, html, None).await
+    }
+
+    async fn send_delivery(
+        &self,
+        chat_id: i64,
+        html: &str,
+        button: Option<DeliveryButton>,
+    ) -> Result<i64, SendError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((chat_id, html.to_owned(), button));
         self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
             Err(SendError::Permanent(
                 "fake sender has no replies left".to_owned(),
@@ -336,6 +349,14 @@ async fn rate_limit_is_respected_without_duplicate_logical_delivery(pool: PgPool
         calls[0]
             .1
             .contains("href=\"https://merchant.example/store/example/product-9001\"")
+    );
+    assert_eq!(
+        calls[0].2.as_ref().map(|button| button.url.as_str()),
+        Some("https://merchant.example/store/example/product-9001")
+    );
+    assert_eq!(
+        calls[0].2.as_ref().map(|button| button.label.as_str()),
+        Some("查看商品")
     );
     assert!(calls[0].1.contains("不保证下单时仍有货"));
 }
@@ -989,6 +1010,329 @@ async fn admin_paths_require_authorization_and_private_targets_are_rejected(pool
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[sqlx::test]
+async fn instance_advisory_locks_are_exclusive_and_release_with_the_connection(pool: PgPool) {
+    let store = Store::new(pool);
+    let first = store
+        .try_acquire_advisory_lock(0x5447_4d4f_0000_0001)
+        .await
+        .unwrap()
+        .expect("first instance should acquire the lock");
+    assert!(
+        store
+            .try_acquire_advisory_lock(0x5447_4d4f_0000_0001)
+            .await
+            .unwrap()
+            .is_none(),
+        "a second instance must not acquire the same lock"
+    );
+    first.release().await.unwrap();
+    assert!(
+        store
+            .try_acquire_advisory_lock(0x5447_4d4f_0000_0001)
+            .await
+            .unwrap()
+            .is_some(),
+        "releasing the guard must release the lock"
+    );
+}
+
+#[sqlx::test]
+async fn migration_status_reports_all_embedded_migrations_applied(pool: PgPool) {
+    let status = Store::new(pool).migration_status().await.unwrap();
+    assert!(status.failed.is_empty());
+    assert_eq!(status.applied, status.available);
+    assert!(status.available.contains(&20261227000003));
+}
+
+#[sqlx::test]
+async fn admin_adds_and_manages_multiple_sources_with_audit(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (accounts, first_source) = add_merchant_and_source(&store, &config, t0).await;
+    let second_url = "https://merchant.example/store/second";
+    let third_url = "https://merchant.example/store/third";
+
+    let denied = accounts
+        .admin_add_source(1001, "merchant", second_url, None, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, ServiceError::Unauthorized));
+
+    let second_source = accounts
+        .admin_add_source(
+            ADMIN_ID,
+            "merchant",
+            second_url,
+            Some("Second list"),
+            t0 + Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+    assert_ne!(second_source, first_source);
+    let sources = accounts.admin_source_health(ADMIN_ID).await.unwrap();
+    assert_eq!(sources.len(), 2);
+    let second = sources
+        .iter()
+        .find(|source| source.id == second_source)
+        .unwrap();
+    assert_eq!(second.label, "Second list");
+    assert_eq!(second.interval_seconds, 60);
+    assert_eq!(second.jitter_seconds, 0);
+    assert!(second.enabled);
+
+    let duplicate = accounts
+        .admin_add_source(
+            ADMIN_ID,
+            "merchant",
+            second_url,
+            None,
+            t0 + Duration::seconds(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(duplicate, ServiceError::AlreadyExists(_)));
+    let missing = accounts
+        .admin_add_source(
+            ADMIN_ID,
+            "missing",
+            "https://merchant.example/store/missing",
+            None,
+            t0 + Duration::seconds(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, ServiceError::NotFound(_)));
+    let long_label = "x".repeat(201);
+    let rejected = accounts
+        .admin_add_source(
+            ADMIN_ID,
+            "merchant",
+            "https://merchant.example/store/long-label",
+            Some(&long_label),
+            t0 + Duration::seconds(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(rejected, ServiceError::InvalidInput(_)));
+
+    accounts
+        .admin_set_source_enabled(ADMIN_ID, second_source, false, t0 + Duration::seconds(3))
+        .await
+        .unwrap();
+    accounts
+        .admin_set_source_interval(ADMIN_ID, second_source, 120, t0 + Duration::seconds(4))
+        .await
+        .unwrap();
+    let (enabled, interval, jitter): (bool, i32, i32) = sqlx::query_as(
+        "SELECT enabled, interval_seconds, jitter_seconds FROM sources WHERE id = $1",
+    )
+    .bind(second_source)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((enabled, interval, jitter), (false, 120, 0));
+    for interval in [0, 86_401] {
+        let rejected = accounts
+            .admin_set_source_interval(ADMIN_ID, second_source, interval, t0)
+            .await
+            .unwrap_err();
+        assert!(matches!(rejected, ServiceError::InvalidInput(_)));
+    }
+
+    sqlx::query("UPDATE sources SET locked_until = $2 WHERE id = $1")
+        .bind(second_source)
+        .bind(t0 + Duration::seconds(120))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let busy = accounts
+        .admin_set_source_url(
+            ADMIN_ID,
+            second_source,
+            third_url,
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(busy, ServiceError::InvalidInput(_)));
+    sqlx::query("UPDATE sources SET locked_until = NULL WHERE id = $1")
+        .bind(second_source)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE sources SET health = 'degraded' WHERE id = $1")
+        .bind(second_source)
+        .execute(&pool)
+        .await
+        .unwrap();
+    accounts
+        .admin_set_source_url(
+            ADMIN_ID,
+            second_source,
+            third_url,
+            t0 + Duration::seconds(11),
+        )
+        .await
+        .unwrap();
+    let (url, health): (String, String) =
+        sqlx::query_as("SELECT url, health FROM sources WHERE id = $1")
+            .bind(second_source)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(url, third_url);
+    assert_eq!(health, "unknown");
+    let conflict = accounts
+        .admin_set_source_url(
+            ADMIN_ID,
+            second_source,
+            "https://merchant.example/store/category",
+            t0 + Duration::seconds(12),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, ServiceError::AlreadyExists(_)));
+
+    accounts
+        .admin_delete_source(ADMIN_ID, second_source, t0 + Duration::seconds(13))
+        .await
+        .unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM sources")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 1);
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM admin_audit WHERE action LIKE 'source.%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for expected in [
+        "source.add",
+        "source.disable",
+        "source.interval",
+        "source.url",
+        "source.remove",
+    ] {
+        assert!(
+            actions.iter().any(|action| action == expected),
+            "{expected}"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn admin_deletes_source_and_merchant_cascades_with_lease_guards(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let t0 = now();
+    let (accounts, source_id) = add_merchant_and_source(&store, &config, t0).await;
+    store.ensure_user(1001, 1001, None, None, t0).await.unwrap();
+    accounts
+        .subscribe(1001, SubscriptionTarget::Source(source_id), t0)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE sources SET locked_until = $2 WHERE id = $1")
+        .bind(source_id)
+        .bind(t0 + Duration::seconds(60))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let busy = accounts
+        .admin_delete_source(ADMIN_ID, source_id, t0 + Duration::seconds(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(busy, ServiceError::InvalidInput(_)));
+    sqlx::query("UPDATE sources SET locked_until = NULL WHERE id = $1")
+        .bind(source_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    accounts
+        .admin_delete_source(ADMIN_ID, source_id, t0 + Duration::seconds(2))
+        .await
+        .unwrap();
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sources), (SELECT count(*) FROM subscriptions)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        (0, 0),
+        "deleting a source cascades its subscriptions"
+    );
+
+    let merchant_id = accounts
+        .admin_add_whmcs(
+            ADMIN_ID,
+            "delete-me",
+            "Delete Me",
+            "https://merchant.example/store/delete-me",
+            None,
+            t0 + Duration::seconds(3),
+        )
+        .await
+        .unwrap();
+    let source_id: i64 = sqlx::query_scalar("SELECT id FROM sources WHERE merchant_id = $1")
+        .bind(merchant_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    accounts
+        .subscribe(1001, SubscriptionTarget::Merchant(merchant_id), t0)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sources SET locked_until = $2 WHERE id = $1")
+        .bind(source_id)
+        .bind(t0 + Duration::seconds(120))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let busy = accounts
+        .admin_delete_merchant(ADMIN_ID, "delete-me", t0 + Duration::seconds(4))
+        .await
+        .unwrap_err();
+    assert!(matches!(busy, ServiceError::InvalidInput(_)));
+    sqlx::query("UPDATE sources SET locked_until = NULL WHERE id = $1")
+        .bind(source_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    accounts
+        .admin_delete_merchant(ADMIN_ID, "delete-me", t0 + Duration::seconds(5))
+        .await
+        .unwrap();
+    let remaining: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM merchants), (SELECT count(*) FROM sources), (SELECT count(*) FROM subscriptions)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining,
+        (1, 0, 0),
+        "the unrelated merchant remains while the deleted merchant and its subscriptions are gone"
+    );
+    let remaining_slug: String = sqlx::query_scalar("SELECT slug FROM merchants")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining_slug, "merchant");
+    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM admin_audit ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(actions.iter().any(|action| action == "source.remove"));
+    assert!(actions.iter().any(|action| action == "merchant.remove"));
 }
 
 #[sqlx::test]

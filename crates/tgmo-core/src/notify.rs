@@ -38,6 +38,26 @@ pub enum SendError {
 #[async_trait]
 pub trait MessageSender: Send + Sync {
     async fn send_html(&self, chat_id: i64, html: &str) -> Result<i64, SendError>;
+
+    /// Send a restock delivery with an optional URL button. Senders that do not
+    /// support inline keyboards fall back to the plain HTML message.
+    async fn send_delivery(
+        &self,
+        chat_id: i64,
+        html: &str,
+        button: Option<DeliveryButton>,
+    ) -> Result<i64, SendError> {
+        let _ = button;
+        self.send_html(chat_id, html).await
+    }
+}
+
+/// An optional URL-only button attached to a restock delivery. It never carries
+/// a callback action or user identity, so it is safe for channel posts too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryButton {
+    pub label: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +190,12 @@ impl DeliveryWorker {
         let attempts_after = job.attempts.saturating_add(1);
         let max_attempts = self.config.max_attempts.max(1) as i32;
 
-        match self.sender.send_html(job.chat_id, &message).await {
+        let button = restock_url_button(&job);
+        match self
+            .sender
+            .send_delivery(job.chat_id, &message, button)
+            .await
+        {
             Ok(message_id) => {
                 let completed_at = completion_time(now, started);
                 self.store
@@ -638,6 +663,24 @@ pub fn render_restock_message(job: &DeliveryJob) -> String {
     message
 }
 
+/// Build the optional "open product" URL button for a restock message. Only a
+/// short HTTP(S) URL is accepted; an invalid or oversized URL simply omits the
+/// button without changing delivery behavior.
+pub fn restock_url_button(job: &DeliveryJob) -> Option<DeliveryButton> {
+    let url = Url::parse(&job.offer_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let url = url.to_string();
+    if url.len() > 256 {
+        return None;
+    }
+    Some(DeliveryButton {
+        label: "查看商品".to_owned(),
+        url,
+    })
+}
+
 pub fn render_admin_alert(plain_message: &str) -> String {
     format!(
         "<b>TGMO 管理员告警</b>\n{}",
@@ -733,6 +776,18 @@ mod tests {
         let message = render_restock_message(&job);
         assert!(!message.contains("javascript:"));
         assert!(!message.contains("<a href="));
+        assert!(restock_url_button(&job).is_none());
+    }
+
+    #[test]
+    fn restock_button_uses_only_short_http_urls() {
+        let button = restock_url_button(&job()).expect("a valid product URL must have a button");
+        assert_eq!(button.label, "查看商品");
+        assert_eq!(button.url, "https://merchant.example/store/vps?a=1&b=2");
+
+        let mut job = job();
+        job.offer_url = format!("https://merchant.example/{}", "a".repeat(300));
+        assert!(restock_url_button(&job).is_none());
     }
 
     #[test]

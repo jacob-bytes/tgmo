@@ -1,7 +1,12 @@
 use async_trait::async_trait;
 use teloxide::{ApiError, RequestError};
-use teloxide::{payloads::SendMessageSetters, prelude::*, types::ParseMode};
-use tgmo_core::notify::{MessageSender, SendError};
+use teloxide::{
+    payloads::SendMessageSetters,
+    prelude::*,
+    types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode},
+};
+use tgmo_core::notify::{DeliveryButton, MessageSender, SendError};
+use url::Url;
 
 /// Sends the durable DM stream through the Telegram Bot API. Discovery/polling
 /// is a separate role, so this sender never consumes updates.
@@ -13,18 +18,44 @@ impl TeloxideSender {
     pub fn new(bot: Bot) -> Self {
         Self { bot }
     }
+
+    async fn send(
+        &self,
+        chat_id: i64,
+        html: &str,
+        button: Option<DeliveryButton>,
+    ) -> Result<i64, SendError> {
+        let mut request = self
+            .bot
+            .send_message(ChatId(chat_id), html.to_owned())
+            .parse_mode(ParseMode::Html);
+        if let Some(button) = button {
+            if let Ok(url) = Url::parse(&button.url) {
+                if matches!(url.scheme(), "http" | "https") {
+                    request = request.reply_markup(InlineKeyboardMarkup::new(vec![vec![
+                        InlineKeyboardButton::url(button.label, url),
+                    ]]));
+                }
+            }
+        }
+        let message = request.await.map_err(map_request_error)?;
+        Ok(i64::from(message.id.0))
+    }
 }
 
 #[async_trait]
 impl MessageSender for TeloxideSender {
     async fn send_html(&self, chat_id: i64, html: &str) -> Result<i64, SendError> {
-        let message = self
-            .bot
-            .send_message(ChatId(chat_id), html.to_owned())
-            .parse_mode(ParseMode::Html)
-            .await
-            .map_err(map_request_error)?;
-        Ok(i64::from(message.id.0))
+        self.send(chat_id, html, None).await
+    }
+
+    async fn send_delivery(
+        &self,
+        chat_id: i64,
+        html: &str,
+        button: Option<DeliveryButton>,
+    ) -> Result<i64, SendError> {
+        self.send(chat_id, html, button).await
     }
 }
 

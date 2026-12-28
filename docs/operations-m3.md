@@ -13,9 +13,9 @@
 - 已注册用户可浏览已启用的商家、品类和商品，查看当前确认库存状态、库存数量（若有）、最近确认时间和数据源健康。
 - 已注册用户可查询自己的订阅，并添加、暂停、恢复或取消订阅。
 - 内置原生 HTML/CSS/JS 前端，支持 Telegram 主题、返回按钮、加载/空态/错误提示和取消确认；没有 Node 构建步骤。
-- 不包含：Web 管理后台、管理员 Web 操作、高级筛选、价格/计费周期/地区展示、分页、自动刷新、多语言和自动购买。
+- 不包含：Web 管理后台、管理员 Web 操作、价格/计费周期/地区展示、自动刷新、完整多语言和自动购买。后续已补充商家/商品的搜索、筛选、排序、分页，以及订阅搜索/筛选和取消撤销。
 
-M3 不新增数据库迁移或表。Mini App 复用 M2 的 `subscriptions`、目录和库存表，不改变抓取、事件、投递和限速语义。
+M3 初始切片不新增数据库迁移或表；后续商品历史新增迁移 `20261227000003_offer_history.sql`。Mini App 复用 M2 的 `subscriptions`、目录和库存表，不改变抓取、事件、投递和限速语义。
 
 ## 2. 运行前提
 
@@ -39,9 +39,9 @@ curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-`tgmo-web.service` 从 `/etc/tgmo/tgmo.env` 读取配置；默认 `TGMO_WEB_BIND=127.0.0.1:8080`，只监听本机回环地址。它依赖已成功执行的 `tgmo-migrate.service`，异常退出会由 systemd 重启。
+`tgmo-web.service` 从 `/etc/tgmo/tgmo.env` 读取配置；默认 `TGMO_WEB_BIND=127.0.0.1:8080`，只监听本机回环地址。安装器可用 `--web-port <port>`（1024–65535）设置其他 loopback 端口并在安装前检查占用；它依赖已成功执行的 `tgmo-migrate.service`，异常退出会由 systemd 重启。
 
-如果使用 GitHub Release 的 `install.sh` 安装，可加 `--with-web` 在首次安装时一并启用该服务；也可在安装后执行上面的 `systemctl enable --now`。重复运行安装脚本时，已启用的 Web 服务会被保留。
+如果使用 GitHub Release 的 `install.sh` 安装，可加 `--with-web` 在首次安装时一并启用该服务；也可在安装后执行上面的 `systemctl enable --now`。首次交互安装且启用 Web 时，安装器会提示输入 Mini App 端口（默认 8080）；非交互场景可传 `--with-web --web-port 18080`。重复运行安装脚本时，已启用的 Web 服务会被保留，未显式传 `--web-port` 时也会保留已有端口。
 
 不需要 Mini App 时不要启用该服务；已经启用时：
 
@@ -69,8 +69,9 @@ cargo run -p tgmo -- web
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | 无 | `web` 进程必填，用于验证 `initData`。必须与 `bot` 相同；为空时 `web` 拒绝启动。更换 Token 后需重启所有使用它的进程。 |
-| `TGMO_WEB_BIND` | `127.0.0.1:8080` | `web` 进程监听地址；不能为空。默认只监听回环地址。 |
+| `TGMO_WEB_BIND` | `127.0.0.1:8080` | `web` 进程监听地址；不能为空。默认只监听回环地址。安装器可用 `--web-port` 只修改端口部分。 |
 | `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS` | `86400` | `initData` 最大有效年龄，允许 60–604800 秒。超出范围时 `web` 拒绝启动。 |
+| `TGMO_METRICS_TOKEN` | 空 | 可选；非空时启用 `GET /metrics`，要求 `Authorization: Bearer <token>`。为空时该路径返回 404。 |
 | `TGMO_ADMIN_IDS` | 空 | `web` 不要求配置；只影响 `/api/me` 的 `is_admin` 标志，当前没有管理员 Web 功能。 |
 | `DATABASE_URL` | 无 | PostgreSQL 连接串；systemd 和本地 Cargo 都使用该变量。 |
 
@@ -78,7 +79,7 @@ systemd 从 `/etc/tgmo/tgmo.env` 读取这些变量，本地 Cargo 从项目根�
 
 ## 4. HTTPS 反向代理
 
-公开 Mini App 前，必须让 HTTPS 域名通过反向代理指向 `127.0.0.1:8080`，并使用受 Telegram 客户端信任的证书。推荐反向代理与 `tgmo-web` 运行在同一台主机；不要直接把 8080 端口暴露到公网。
+公开 Mini App 前，必须让 HTTPS 域名通过反向代理指向 `127.0.0.1:8080`（如果通过 `--web-port` 或 `TGMO_WEB_BIND` 修改了端口，则替换为实际端口），并使用受 Telegram 客户端信任的证书。推荐反向代理与 `tgmo-web` 运行在同一台主机；不要直接把后端端口暴露到公网。
 
 ### 4.1 Caddy
 
@@ -166,26 +167,29 @@ Mini App 没有管理员操作。`/api/me` 的 `is_admin` 仅供显示或后续�
 |---|---|---|
 | `GET /healthz` | 无 | 进程存活探测，返回 `{"status":"ok"}`；不检查数据库，也不代表目录数据可读。 |
 | `GET /readyz` | 无 | PostgreSQL 连通性探测：可用时返回 200 和 `{"status":"ready"}`，数据库不可用时返回 503 和 `{"status":"unavailable"}`；不检查数据源或 Telegram。 |
+| `GET /metrics` | Bearer Token | 仅当配置 `TGMO_METRICS_TOKEN` 时启用；返回 Prometheus 文本格式的队列、数据源和频道绑定数量。Token 错误返回 401，未配置返回 404，响应使用 `no-store`。 |
 | `GET /`、`GET /app.js`、`GET /styles.css` | 无 | 内嵌页面与静态资源。 |
 | `GET /api/me` | 有效 `initData` | 返回 `registered`、`is_admin`、`user_id`、`first_name`、`username`；不创建用户。 |
-| `GET /api/catalog/merchants` | 已注册 | 已启用的商家列表（`id`、`slug`、`name`）。 |
+| `GET /api/catalog/merchants` | 已注册 | 已启用的商家列表（`id`、`slug`、`name`）。支持 `q` 搜索、`limit`（默认 50，最大 200）和 `offset`，仍返回数组。 |
 | `GET /api/catalog/merchants/{id}` | 已注册 | 已启用商家及其已启用品类列表。 |
-| `GET /api/catalog/sources/{id}` | 已注册 | 已启用品类及其可见、启用商品；包含数据源健康和最近成功时间、当前确认库存状态、数量（若有）和最近确认时间。 |
+| `GET /api/catalog/sources/{id}` | 已注册 | 已启用品类及其可见、启用商品；包含数据源健康、最近成功时间、当前确认库存状态、数量、价格、最近确认时间。支持 `q`、`status`（`all`、`in_stock`、`out_of_stock`、`unknown`）、`sort`（`recent`、`name`、`name_desc`、`stock`、`quantity`）、`limit` 和 `offset`。 |
+| `GET /api/catalog/offers/{id}` | 已注册 | 当前可见、启用商品的 DTO，以及最多 100 条 `offer_history` 库存/价格变化时间线。 |
 | `GET /api/subscriptions` | 已注册 | 当前用户的订阅列表，包含目标类型、目标 ID、标题、启用状态和可用状态。 |
 | `POST /api/subscriptions` | 已注册 | 请求体 `{"target_kind":"merchant|source|offer","target_id":123}`；返回 `{"id": ...}`。重复添加同一目标返回已有订阅 ID。 |
 | `PATCH /api/subscriptions/{id}` | 已注册 | 请求体 `{"enabled": true|false}`；只能修改当前用户自己的订阅；成功返回 204。 |
 | `DELETE /api/subscriptions/{id}` | 已注册 | 只能删除当前用户自己的订阅；成功返回 204，不删除用户资料。 |
 
-`target_kind` 也接受 `category` 作为 `source` 的别名。`target_id` 必须为正整数；目标必须已启用且属于当前用户可订阅的范围。列表只读取数据库，不触发抓取或 Telegram 调用。商品页链接只在用户主动点击时打开商家的 HTTP(S) 页面；在 Telegram 中优先调用 `WebApp.openLink`，普通浏览器回退到带 `noopener noreferrer` 的链接。
+`target_kind` 也接受 `category` 作为 `source` 的别名。`target_id` 必须为正整数；目标必须已启用且属于当前用户可订阅的范围。列表只读取数据库，不触发抓取或 Telegram 调用。商品页链接只在用户主动点击时打开商家的 HTTP(S) 页面；在 Telegram 中优先调用 `WebApp.openLink`，普通浏览器回退到带 `noopener noreferrer` 的链接。目录分页接口返回数组，不返回总数字段；前端通过多取一条判断是否还有下一页。
 
 ## 8. 界面与数据语义
 
 - 页面按“商家 → 品类 → 商品”浏览；商品卡片显示“有货/缺货/未知”、库存数量（若有）和最近确认时间。未知不会被显示为缺货。
 - 数据源健康不是 `healthy` 时，商品页会提示以下状态可能已过期；没有成功检查时也会明确提示。
-- “我的订阅”页支持暂停、恢复和取消；取消前使用 Telegram 原生确认框。订阅目标被停用或删除时显示不可用，不会假装仍在监控。
+- “我的订阅”页支持搜索、按启用状态筛选、单条暂停/恢复、批量暂停/恢复和取消；取消前使用 Telegram 原生确认框，取消后的 6 秒内可以在提示条上撤销。批量操作只修改状态需要变化的订阅，不改变订阅目标。订阅目标被停用或删除时显示不可用，不会假装仍在监控。
+- 商品历史页按时间倒序显示最多 100 条已记录变化；相邻记录会显示“库存 缺货 → 有货”这类状态转换和“价格 $9 → $10”这类前后值。完整的首条记录标记为“基线”；达到 100 条截断时不把最后一条误标为基线。前端只展示数据库返回的值，不推断价格涨跌方向，也不生成价格通知。
 - Bot 私信与 Mini App 操作同一个 `subscriptions` 表，没有订阅副本。暂停、取消或 `/delete_me` 时，不再被任何启用订阅覆盖的待发送通知会在同一数据库事务中立即取消；重新订阅不会让旧事件复活。Worker 在限速等待之后、真正发送之前还会再次复核，作为第二道保护。Mini App 的取消订阅不等于删除资料。
 - Mini App 只提供现有库存状态和最近确认时间，不保证下单时仍有货，也不提供购买、加购物车或下单能力。
-- 页面在打开、导航和操作后查询 API，不会自动轮询刷新；需要最新状态时重新打开或切换页面。当前没有分页。
+- 页面在打开、导航和操作后查询 API，不会自动轮询刷新；需要最新状态时重新打开或切换页面。商家和商品列表支持分页，旧分页在筛选或重新加载后被新结果取代。
 
 请求和响应模型由 `tgmo-core` 的领域/存储层提供；数据库约束、事件、投递和去重规则与 M1/M2 相同。Mini App 不改变抓取频率、频道发布、管理员告警或保留期清理。
 
@@ -193,14 +197,20 @@ Mini App 没有管理员操作。`/api/me` 的 `is_admin` 仅供显示或后续�
 
 本地或 CI：
 
+需要 PostgreSQL 16、Rust 1.85+；前端测试需要 Node.js 24+。
+
 ```bash
 export DATABASE_URL=postgres://tgmo:change-me-please@127.0.0.1:5432/tgmo
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
+bash tests/install_version_compare.sh
+bash tests/install_upgrade_backup.sh
+npm ci
+npm run test:web
 ```
 
-当前 89 项测试通过，另有 1 项默认 ignored 的实时站点 smoke test。M3 初始切片包含：
+当前 100 项 Rust 测试通过，另有 1 项默认 ignored 的实时站点 smoke test；此外还有 2 项 Node/jsdom 前端交互测试和安装器脚本测试。M3 初始切片包含：
 
 - 4 项 `telegram_auth` 单元测试：包含 `signature` 字段的正确签名、逐字段篡改、缺失 hash、重复字段、过期时间和未来时间。
 - 1 项 Mini App API 集成测试：无 header、错误 Token、过期 `initData` 返回 401；未注册用户的 `/api/me` 不创建用户且目录返回 403；已注册用户的目录、订阅新增/查询/暂停/删除、`/healthz`/`/readyz` 和 CSP 响应头。
@@ -214,6 +224,12 @@ cargo test --locked --workspace --all-targets
 - 抓取器新增宿主名解析到回环地址时在连接前拒绝、以及 chunked 响应超过上限时边读边失败、不等待整个响应体的测试；IPv6 分类补充 NAT64、6to4、Teredo、IPv4-compatible、基准测试、ORCHID 和文档地址等特殊范围。
 - WHMCS 适配器新增标准 `cart.php?...pid=` 链接、`product_id`、`data-product-id`、缺少稳定 ID 的脚本链接不合并、文本库存标签测试；消息渲染新增超长/高转义文本和超长 URL 的最终长度上限测试。
 - Bot 交互回复的进程级限速器新增同 Chat 间隔测试；消息渲染测试同时验证 HTML 标签闭合。
+- 管理员数据源管理测试覆盖新增/重复 URL/标签校验、单独启停、间隔调整、URL 更新和冲突、审计、活跃租约保护、删除数据源/商家级联；诊断相关测试覆盖单实例 advisory lock、迁移状态和 `/admin test_source` 格式化。
+- Mini App API 测试覆盖商家搜索、offset 分页、商品状态筛选、排序、limit 和商品历史接口；监控集成测试覆盖价格变化与库存变化历史、重复观测不重复写入、历史不重复生成事件。
+- 投递测试断言补货通知会传递“查看商品”URL 按钮；按钮构造单元测试覆盖合法 HTTP(S) URL、非 HTTP(S) 协议和超过 256 字节 URL 时省略按钮，不改变投递结果。
+- 可选 `/metrics` 测试覆盖未配置时 404、Bearer Token 错误时 401、正确 Token 返回 Prometheus 文本、`no-store` 和不泄露数据库连接串。
+- 前端 jsdom 测试覆盖启动、商家分页、搜索、状态筛选、商品历史（包括库存转换和价格前后值差值提示）、订阅搜索/状态筛选/取消撤销以及订阅批量暂停/恢复；安装器测试覆盖版本比较、端口校验、升级备份和失败回滚文件操作。
+- Bot 回调测试覆盖带页码的浏览/订阅回调、页码必须是正整数以及旧回调默认第 1 页；管理员列表测试覆盖每页数量、上一页/下一页提示和超范围页码夹取；前端测试同时覆盖订阅批量暂停/恢复。
 
 本次实现还用真实本地 HTTP 进程做了手工冒烟：使用合成测试 Token、独立 PostgreSQL 数据库和签名测试数据验证了健康检查、静态资源、安全响应头、`/api/me`、目录、未注册 403、订阅全生命周期和 204 响应。随后用无头 Chrome 和 Telegram SDK 测试桩走通了商家、品类、商品浏览，订阅、暂停、取消，未注册提示页，返回导航，390px 和 320px 宽度及深色主题；测试中没有页面异常、控制台错误或横向溢出。该浏览器测试使用注入的测试 `initData`，不是真实 Telegram 客户端。
 
@@ -227,7 +243,7 @@ cargo test --locked --workspace --all-targets
 
 - **所有 API 都返回 401：** 从 Telegram 重新打开 Mini App；检查 `tgmo web` 与 Bot 是否使用同一个 `TELEGRAM_BOT_TOKEN`，确认没有在 BotFather 更换 Token 后忘记重启 `web`；确认反向代理没有剥离 `X-Telegram-Init-Data`；检查系统时钟和 `TGMO_WEB_INIT_DATA_MAX_AGE_SECONDS`。
 - **看到“先在 Bot 里发送 /start”：** 该 Telegram 用户尚未注册。先在 Bot 私聊发送 `/start`，再点重试或重新打开。
-- **页面打不开或一直加载：** 本地先访问 `http://127.0.0.1:8080/healthz` 和 `/readyz`；确认 `systemctl status tgmo-web.service` 正常、数据库可用、`/etc/tgmo/tgmo.env` 中 `TGMO_WEB_BIND` 与反向代理转发一致。查看 `journalctl -u tgmo-web.service -f`。HTTPS 证书必须受 Telegram 客户端信任。
+- **页面打不开或一直加载：** 本地先访问 `http://127.0.0.1:8080/healthz` 和 `/readyz`（自定义端口时替换 8080）；确认 `systemctl status tgmo-web.service` 正常、数据库可用、`/etc/tgmo/tgmo.env` 中 `TGMO_WEB_BIND` 与反向代理转发一致。查看 `journalctl -u tgmo-web.service -f`。HTTPS 证书必须受 Telegram 客户端信任。
 - **Telegram 拒绝 Mini App URL：** 确认 URL 使用 HTTPS、可从手机网络访问，并与 BotFather 中填写的一致；确认菜单按钮 URL 已保存。
 - **目录为空：** 商家或数据源未启用，或商品未建立可见关联；Mini App 只读取数据库。检查管理员 Bot 的 `/admin merchants` 和 `/admin sources`，并确认 Worker 正在运行。
 - **状态时间看起来过期：** 页面会在数据源异常时保留并标注上次确认状态；检查 Worker 和 `/admin sources`。页面本身不会自动刷新。
@@ -238,10 +254,10 @@ cargo test --locked --workspace --all-targets
 
 - 真实 Telegram 端到端和真实频道/菜单验证未完成；自动化以合成 Token、测试签名和模拟 Telegram 身份为主。
 - 仓库当前不提供容器部署；systemd 单元需要 Linux/systemd 主机，首次安装前应验证。
-- 没有 Web 管理后台、管理员 Web 操作、高级筛选、价格/计费周期/地区展示、分页、自动刷新或多语言。
+- 没有 Web 管理后台、管理员 Web 操作、价格/计费周期/地区高级筛选、自动刷新或多语言；价格变化只进入商品历史，不生成降价通知。
 - `/healthz` 只表示进程可响应；依赖可用性看 `/readyz`，但它也只检查数据库连通性，不代表商家数据源可解析。
 - Web API 没有独立的用户限流；依赖 Telegram `initData` 校验和合理部署，建议在反向代理层配置请求速率限制。Bot 命令的节流不会自动限制 Mini App 请求。
-- API 每次返回完整目录/订阅列表，当前没有分页；商家和商品很多时响应会变大。
+- 商家和商品目录已支持搜索、筛选、排序和分页；订阅列表仍一次返回当前用户全部订阅，数量很大时响应会变大。
 - 前端和 API 都按域名根路径（`/`、`/app.js`、`/styles.css`、`/api/...`）提供，当前不支持部署在子路径下；若需要子路径前缀，必须先修改资源与 API 路径。
 - 没有服务器会话或一次性 nonce；合法 `initData` 在一定有效期内可被持有者重放。必须依靠 HTTPS、日志保护和较短的时效控制风险。
 - 许可证仍未确定，公开部署前仍需完成真实端到端验收。

@@ -9,7 +9,7 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -35,6 +35,7 @@ struct WebState {
     accounts: AccountsService,
     bot_token: String,
     init_data_max_age_seconds: u64,
+    metrics_token: Option<String>,
 }
 
 #[derive(Debug)]
@@ -158,6 +159,21 @@ struct OfferDto {
     stock_state: String,
     stock_quantity: Option<i32>,
     last_verified_at: Option<DateTime<Utc>>,
+    price_text: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OfferHistoryDto {
+    observed_at: DateTime<Utc>,
+    stock_state: String,
+    stock_quantity: Option<i32>,
+    price_text: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OfferDetailResponse {
+    offer: OfferDto,
+    history: Vec<OfferHistoryDto>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +201,55 @@ struct CreateSubscriptionRequest {
 #[derive(Deserialize)]
 struct UpdateSubscriptionRequest {
     enabled: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CatalogQuery {
+    q: Option<String>,
+    status: Option<String>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+impl CatalogQuery {
+    fn search(&self) -> String {
+        self.q
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(100)
+            .collect()
+    }
+
+    fn limit(&self) -> i64 {
+        i64::try_from(self.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50)
+    }
+
+    fn offset(&self) -> i64 {
+        i64::try_from(self.offset.unwrap_or(0).min(1_000_000)).unwrap_or(0)
+    }
+
+    fn status(&self) -> &str {
+        match self.status.as_deref() {
+            Some("in_stock") => "in_stock",
+            Some("out_of_stock") => "out_of_stock",
+            Some("unknown") => "unknown",
+            _ => "all",
+        }
+    }
+
+    fn sort(&self) -> &str {
+        match self.sort.as_deref() {
+            Some("name") => "name",
+            Some("name_desc") => "name_desc",
+            Some("stock") => "stock",
+            Some("quantity") => "quantity",
+            Some("recent") => "recent",
+            _ => "id",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -222,10 +287,15 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
     }
 
     let accounts = AccountsService::new(store, &config);
+    let metrics_token = env::var("TGMO_METRICS_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     let state = Arc::new(WebState {
         accounts,
         bot_token,
         init_data_max_age_seconds,
+        metrics_token,
     });
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -249,10 +319,12 @@ fn build_router(state: Arc<WebState>) -> Router {
         .route("/styles.css", get(styles_css))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .route("/api/me", get(api_me))
         .route("/api/catalog/merchants", get(api_merchants))
         .route("/api/catalog/merchants/{id}", get(api_merchant))
         .route("/api/catalog/sources/{id}", get(api_source))
+        .route("/api/catalog/offers/{id}", get(api_offer))
         .route(
             "/api/subscriptions",
             get(api_list_subscriptions).post(api_create_subscription),
@@ -303,9 +375,54 @@ async fn readyz(State(state): State<Arc<WebState>>) -> Response {
     }
 }
 
+async fn metrics(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
+    let Some(expected) = state.metrics_token.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !provided.is_some_and(|value| constant_time_eq(expected, value)) {
+        let mut response = StatusCode::UNAUTHORIZED.into_response();
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    match crate::metrics::render(state.accounts.store()).await {
+        Ok(body) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            )],
+            body,
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(error = %error, "metrics query failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn constant_time_eq(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(provided)
+        .fold(0_u8, |diff, (left, right)| diff | (left ^ right))
+        == 0
+}
+
 async fn security_headers(request: axum::http::Request<Body>, next: Next) -> Response {
     let path = request.uri().path();
-    let no_store = path.starts_with("/api/") || path == "/healthz" || path == "/readyz";
+    let no_store =
+        path.starts_with("/api/") || path == "/healthz" || path == "/readyz" || path == "/metrics";
     let static_asset = path == "/" || path == "/app.js" || path == "/styles.css";
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -397,12 +514,13 @@ fn merchant_dto(merchant: tgmo_core::store::MerchantOption) -> MerchantDto {
 async fn api_merchants(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,
+    Query(query): Query<CatalogQuery>,
 ) -> Result<Json<Vec<MerchantDto>>, ApiError> {
     require_registered_user(&headers, &state).await?;
     let merchants = state
         .accounts
         .store()
-        .list_enabled_merchants()
+        .list_enabled_merchants_page(&query.search(), query.limit(), query.offset())
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(merchants.into_iter().map(merchant_dto).collect()))
@@ -450,13 +568,44 @@ fn offer_dto(offer: OfferOption) -> OfferDto {
         stock_state: offer.stock_state,
         stock_quantity: offer.stock_quantity,
         last_verified_at: offer.last_verified_at,
+        price_text: offer.price_text,
     }
+}
+
+async fn api_offer(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Path(offer_id): Path<i64>,
+) -> Result<Json<OfferDetailResponse>, ApiError> {
+    require_registered_user(&headers, &state).await?;
+    let Some((offer, history)) = state
+        .accounts
+        .store()
+        .offer_detail_with_history(offer_id, 100)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::NotFound);
+    };
+    Ok(Json(OfferDetailResponse {
+        offer: offer_dto(offer),
+        history: history
+            .into_iter()
+            .map(|item| OfferHistoryDto {
+                observed_at: item.observed_at,
+                stock_state: item.stock_state,
+                stock_quantity: item.stock_quantity,
+                price_text: item.price_text,
+            })
+            .collect(),
+    }))
 }
 
 async fn api_source(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,
     Path(source_id): Path<i64>,
+    Query(query): Query<CatalogQuery>,
 ) -> Result<Json<SourceDetailResponse>, ApiError> {
     require_registered_user(&headers, &state).await?;
     let source = state
@@ -469,7 +618,14 @@ async fn api_source(
     let offers = state
         .accounts
         .store()
-        .list_offers_for_source(source_id)
+        .list_offers_for_source_page(
+            source_id,
+            &query.search(),
+            query.status(),
+            query.sort(),
+            query.limit(),
+            query.offset(),
+        )
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(SourceDetailResponse {
@@ -481,11 +637,7 @@ async fn api_source(
             health: source.health,
             last_success_at: source.last_success_at,
         },
-        offers: offers
-            .into_iter()
-            .filter(|offer| offer.active)
-            .map(offer_dto)
-            .collect(),
+        offers: offers.into_iter().map(offer_dto).collect(),
     }))
 }
 
@@ -629,14 +781,19 @@ mod tests {
         format!("{}&hash={hash}", serializer.finish())
     }
 
-    fn test_state(pool: PgPool) -> Arc<WebState> {
+    fn test_state_with_metrics(pool: PgPool, metrics_token: Option<&str>) -> Arc<WebState> {
         let store = Store::new(pool);
         let config = Config::for_tests("postgres://unused/test");
         Arc::new(WebState {
             accounts: AccountsService::new(store, &config),
             bot_token: TEST_TOKEN.to_owned(),
             init_data_max_age_seconds: 3_600,
+            metrics_token: metrics_token.map(ToOwned::to_owned),
         })
+    }
+
+    fn test_state(pool: PgPool) -> Arc<WebState> {
+        test_state_with_metrics(pool, None)
     }
 
     fn request(
@@ -729,6 +886,295 @@ mod tests {
         .await
         .unwrap();
         (merchant_id, source_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_offer(
+        pool: &PgPool,
+        merchant_id: i64,
+        source_id: i64,
+        external_id: &str,
+        name: &str,
+        stock_state: &str,
+        stock_quantity: Option<i32>,
+        price_text: Option<&str>,
+        verified_at: DateTime<Utc>,
+    ) -> i64 {
+        let attributes = price_text
+            .map(|price| sqlx::types::Json(json!({"price_text": price})))
+            .unwrap_or_else(|| sqlx::types::Json(json!({})));
+        let offer_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO offers (
+                merchant_id, external_id, authoritative_source_id,
+                canonical_url, name, attributes
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING id
+            "#,
+        )
+        .bind(merchant_id)
+        .bind(external_id)
+        .bind(source_id)
+        .bind(format!("https://merchant.example/store/{external_id}"))
+        .bind(name)
+        .bind(attributes)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO offer_state (
+                offer_id, stock_state, stock_quantity, state_version,
+                last_verified_at, state_changed_at
+            )
+            VALUES ($1, $2, $3, 1, $4, $4)
+            "#,
+        )
+        .bind(offer_id)
+        .bind(stock_state)
+        .bind(stock_quantity)
+        .bind(verified_at)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO source_offers (source_id, offer_id, merchant_id, visible)
+            VALUES ($1, $2, $3, TRUE)
+            "#,
+        )
+        .bind(source_id)
+        .bind(offer_id)
+        .bind(merchant_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        offer_id
+    }
+
+    #[sqlx::test(migrations = "../tgmo-core/migrations")]
+    async fn mini_app_catalog_search_filter_sort_pagination_and_history(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        let now = Utc::now();
+        let user_id = 9_103_i64;
+        store
+            .ensure_user(user_id, user_id, Some("synthetic"), Some("en"), now)
+            .await
+            .unwrap();
+        let (merchant_id, source_id) = seed_catalog(&pool).await;
+        sqlx::query(
+            "INSERT INTO merchants (slug, name, adapter_key) VALUES ('other', 'Other Merchant', 'whmcs')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let baseline_offer: i64 =
+            sqlx::query_scalar("SELECT id FROM offers WHERE external_id = 'sku-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            r#"UPDATE offers SET attributes = '{"price_text":"$10.00 USD"}'::jsonb WHERE id = $1"#,
+        )
+        .bind(baseline_offer)
+        .execute(&pool)
+        .await
+        .unwrap();
+        insert_offer(
+            &pool,
+            merchant_id,
+            source_id,
+            "sku-2",
+            "Alpha VPS",
+            "out_of_stock",
+            Some(0),
+            Some("$5.00 USD"),
+            now + chrono::Duration::minutes(1),
+        )
+        .await;
+        insert_offer(
+            &pool,
+            merchant_id,
+            source_id,
+            "sku-3",
+            "Alpha Lite",
+            "in_stock",
+            Some(3),
+            Some("$12.00 USD"),
+            now + chrono::Duration::minutes(2),
+        )
+        .await;
+        for (offset, state, quantity, price) in [
+            (-120, "out_of_stock", Some(0), Some("$10.00 USD")),
+            (-60, "in_stock", Some(2), Some("$10.00 USD")),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO offer_history (
+                    offer_id, observed_at, stock_state, stock_quantity, price_text
+                )
+                VALUES ($1, $2, $3, $4, $5)
+                "#,
+            )
+            .bind(baseline_offer)
+            .bind(now + chrono::Duration::seconds(offset))
+            .bind(state)
+            .bind(quantity)
+            .bind(price)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let app = build_router(test_state(pool.clone()));
+        let init_data = signed_init_data(TEST_TOKEN, user_id, "Catalog", now.timestamp());
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/catalog/merchants?q=Ownership",
+                Some(&init_data),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let merchants = response_json(response).await;
+        assert_eq!(merchants.as_array().unwrap().len(), 1);
+        assert_eq!(merchants[0]["name"], "Ownership Demo");
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/catalog/merchants?limit=1&offset=1",
+                Some(&init_data),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response_json(response).await.as_array().unwrap().len(), 1);
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/catalog/sources/{source_id}?q=Alpha&status=in_stock"),
+                Some(&init_data),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail = response_json(response).await;
+        let offers = detail["offers"].as_array().unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["name"], "Alpha Lite");
+        assert_eq!(offers[0]["price_text"], "$12.00 USD");
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/catalog/sources/{source_id}?sort=quantity&limit=2&offset=1"),
+                Some(&init_data),
+                None,
+            ))
+            .await
+            .unwrap();
+        let detail = response_json(response).await;
+        let names: Vec<_> = detail["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|offer| offer["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Alpha VPS", "VPS One"]);
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/catalog/sources/{source_id}?limit=2"),
+                Some(&init_data),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(response).await["offers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/catalog/offers/{baseline_offer}"),
+                Some(&init_data),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail = response_json(response).await;
+        assert_eq!(detail["offer"]["price_text"], "$10.00 USD");
+        let history = detail["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["stock_state"], "in_stock");
+        assert_eq!(history[1]["stock_state"], "out_of_stock");
+        assert!(
+            history[0]["observed_at"].as_str().unwrap()
+                > history[1]["observed_at"].as_str().unwrap()
+        );
+    }
+
+    #[sqlx::test(migrations = "../tgmo-core/migrations")]
+    async fn optional_metrics_endpoint_requires_configured_bearer_token(pool: PgPool) {
+        let disabled = build_router(test_state(pool.clone()));
+        let response = disabled
+            .oneshot(request(Method::GET, "/metrics", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let app = build_router(test_state_with_metrics(
+            pool,
+            Some("synthetic-metrics-token"),
+        ));
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, "/metrics", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .header(header::AUTHORIZATION, "Bearer synthetic-metrics-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("tgmo_up 1"));
+        assert!(text.contains("tgmo_version_info"));
+        assert!(text.contains("tgmo_sources"));
+        assert!(!text.contains("postgres://"));
     }
 
     #[sqlx::test(migrations = "../tgmo-core/migrations")]

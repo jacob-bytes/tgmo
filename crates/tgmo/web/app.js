@@ -52,12 +52,13 @@
     explore: document.getElementById('tab-explore'),
     subscriptions: document.getElementById('tab-subs'),
   };
+  const PAGE_SIZE = 20;
 
   const state = {
     initData: tg ? tg.initData || '' : '',
     me: null,
     subscriptions: [],
-    current: { name: 'explore' },
+    current: { name: 'explore', q: '', limit: PAGE_SIZE },
     history: [],
     loadTicket: 0,
     gated: true,
@@ -230,13 +231,31 @@
     return characters.length ? characters[0].toUpperCase() : '?';
   }
 
-  function showToast(message) {
+  function showToast(message, action) {
     window.clearTimeout(state.toastTimer);
-    toastEl.textContent = message;
+    const children = [el('span', { class: 'toast-message', text: message })];
+    if (action) {
+      const actionButton = el('button', {
+        class: 'toast-action',
+        type: 'button',
+        text: action.label,
+        onclick: async () => {
+          actionButton.disabled = true;
+          try {
+            await action.onClick();
+          } catch (error) {
+            handleActionError(error);
+          }
+        },
+      });
+      children.push(actionButton);
+    }
+    toastEl.replaceChildren(...children);
+    toastEl.classList.toggle('has-action', Boolean(action));
     toastEl.classList.add('is-visible');
     state.toastTimer = window.setTimeout(() => {
       toastEl.classList.remove('is-visible');
-    }, 2800);
+    }, action ? 6000 : 2800);
   }
 
   function hapticSuccess() {
@@ -560,6 +579,26 @@
     });
   }
 
+  function setAllSubscriptions(enabled, button) {
+    const targets = state.subscriptions.filter(
+      (subscription) => subscription.enabled !== enabled,
+    );
+    if (!targets.length) {
+      return;
+    }
+    return runAction(button, async () => {
+      for (const subscription of targets) {
+        await api(`/api/subscriptions/${subscription.id}`, {
+          method: 'PATCH',
+          body: { enabled },
+        });
+      }
+      showToast(`已${enabled ? '恢复' : '暂停'} ${targets.length} 条订阅`);
+      hapticSuccess();
+      await loadCurrent({ preserveScroll: true, focus: false });
+    });
+  }
+
   async function removeSubscription(subscription, button) {
     const confirmed = await confirmDialog(`取消订阅「${subscription.title}」？`);
     if (!confirmed) {
@@ -567,7 +606,21 @@
     }
     await runAction(button, async () => {
       await api(`/api/subscriptions/${subscription.id}`, { method: 'DELETE' });
-      showToast('已取消订阅');
+      showToast('已取消订阅', {
+        label: '撤销',
+        onClick: async () => {
+          await api('/api/subscriptions', {
+            method: 'POST',
+            body: {
+              target_kind: subscription.target_kind,
+              target_id: subscription.target_id,
+            },
+          });
+          showToast('已恢复订阅');
+          hapticSuccess();
+          await loadCurrent({ preserveScroll: true, focus: false });
+        },
+      });
       await loadCurrent({ preserveScroll: true, focus: false });
     });
   }
@@ -595,7 +648,7 @@
       return;
     }
     state.history = [];
-    state.current = { name };
+    state.current = { name, q: '', limit: PAGE_SIZE };
     loadCurrent();
   }
 
@@ -620,13 +673,28 @@
     loadCurrent({ scrollTo: previous.scroll });
   }
 
+  function pageLimit(view) {
+    const limit = Number(view.limit);
+    return Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : PAGE_SIZE;
+  }
+
   async function fetchViewData(view) {
+    const limit = pageLimit(view);
     if (view.name === 'explore') {
-      const [merchants, subscriptions] = await Promise.all([
-        api('/api/catalog/merchants'),
+      const params = new URLSearchParams({ limit: String(limit + 1) });
+      const query = (view.q || '').trim();
+      if (query) {
+        params.set('q', query);
+      }
+      const [merchantRows, subscriptions] = await Promise.all([
+        api(`/api/catalog/merchants?${params.toString()}`),
         api('/api/subscriptions'),
       ]);
-      return { merchants, subscriptions };
+      return {
+        merchants: merchantRows.slice(0, limit),
+        hasMore: merchantRows.length > limit,
+        subscriptions,
+      };
     }
     if (view.name === 'subscriptions') {
       return { subscriptions: await api('/api/subscriptions') };
@@ -639,11 +707,31 @@
       return { detail, subscriptions };
     }
     if (view.name === 'source') {
+      const params = new URLSearchParams({
+        limit: String(limit + 1),
+        status: view.status || 'all',
+        sort: view.sort || 'recent',
+      });
+      const query = (view.q || '').trim();
+      if (query) {
+        params.set('q', query);
+      }
       const [detail, subscriptions] = await Promise.all([
-        api(`/api/catalog/sources/${view.id}`),
+        api(`/api/catalog/sources/${view.id}?${params.toString()}`),
         api('/api/subscriptions'),
       ]);
-      return { detail, subscriptions };
+      const hasMore = detail.offers.length > limit;
+      if (hasMore) {
+        detail.offers = detail.offers.slice(0, limit);
+      }
+      return { detail, subscriptions, hasMore };
+    }
+    if (view.name === 'offer') {
+      const [detail, subscriptions] = await Promise.all([
+        api(`/api/catalog/offers/${view.id}`),
+        api('/api/subscriptions'),
+      ]);
+      return { offer: detail.offer, history: detail.history, subscriptions };
     }
     throw new Error('未知页面');
   }
@@ -689,6 +777,9 @@
   function offerCard(offer, subscriptions) {
     const status = statusInfo(offer.stock_state);
     const meta = [];
+    if (offer.price_text) {
+      meta.push(el('span', { class: 'meta-item', text: offer.price_text }));
+    }
     if (offer.stock_quantity !== null && offer.stock_quantity !== undefined) {
       meta.push(el('span', { class: 'meta-item', text: `库存 ${offer.stock_quantity}` }));
     }
@@ -703,6 +794,16 @@
     if (url) {
       actions.push(makeLinkButton({ label: '商品页', href: url, iconName: 'external-link' }));
     }
+    actions.push(
+      makeButton({
+        label: '历史',
+        iconName: 'clock',
+        variant: 'subtle',
+        compact: true,
+        ariaLabel: `查看 ${offer.name} 的历史记录`,
+        onClick: () => openView({ name: 'offer', id: offer.id }),
+      }),
+    );
     actions.push(targetSubscriptionButton('offer', offer.id, '订阅', subscriptions));
     return el(
       'article',
@@ -720,6 +821,64 @@
       ),
       el('div', { class: 'offer-meta' }, ...meta),
       el('div', { class: 'offer-actions' }, ...actions),
+    );
+  }
+
+  function historyCard(item, previous, isBaseline) {
+    const status = statusInfo(item.stock_state);
+    const details = [];
+    if (item.price_text) {
+      details.push(item.price_text);
+    }
+    if (item.stock_quantity !== null && item.stock_quantity !== undefined) {
+      details.push(`数量 ${item.stock_quantity}`);
+    }
+    const changes = [];
+    if (previous) {
+      if (previous.stock_state !== item.stock_state) {
+        changes.push({
+          tone: 'stock',
+          text: `库存 ${statusInfo(previous.stock_state).label} → ${status.label}`,
+        });
+      }
+      const previousPrice = previous.price_text || '未标注';
+      const currentPrice = item.price_text || '未标注';
+      if (previousPrice !== currentPrice) {
+        changes.push({
+          tone: 'price',
+          text: `价格 ${previousPrice} → ${currentPrice}`,
+        });
+      }
+    } else if (isBaseline) {
+      changes.push({ tone: 'baseline', text: '基线' });
+    }
+    return el(
+      'article',
+      { class: 'history-item' },
+      el('div', { class: 'history-time', text: formatTime(item.observed_at) }),
+      el(
+        'div',
+        { class: 'history-side' },
+        el(
+          'div',
+          { class: 'history-detail' },
+          el(
+            'span',
+            { class: `status-badge ${status.className}` },
+            el('span', { class: 'status-dot', 'aria-hidden': 'true' }),
+            status.label,
+          ),
+          details.length
+            ? el('span', { class: 'meta-item', text: details.join(' · ') })
+            : null,
+        ),
+        ...changes.map((change) =>
+          el('span', {
+            class: `history-change history-change-${change.tone}`,
+            text: change.text,
+          }),
+        ),
+      ),
     );
   }
 
@@ -772,19 +931,117 @@
     );
   }
 
-  function renderExplore(data) {
+  function catalogSearch({ value, placeholder, onSubmit }) {
+    const input = el('input', {
+      type: 'search',
+      class: 'search-input',
+      placeholder,
+      'aria-label': placeholder,
+      autocomplete: 'off',
+      value: value || '',
+    });
+    return el(
+      'form',
+      {
+        class: 'catalog-search',
+        role: 'search',
+        onsubmit: (event) => {
+          event.preventDefault();
+          onSubmit(input.value.trim());
+        },
+      },
+      input,
+      el(
+        'button',
+        { class: 'btn btn-primary btn-compact', type: 'submit' },
+        el('span', { class: 'btn-label', text: '搜索' }),
+      ),
+    );
+  }
+
+  function catalogSelect({ label, value, options, onChange }) {
+    const select = el(
+      'select',
+      {
+        class: 'filter-select',
+        'aria-label': label,
+        onchange: (event) => onChange(event.currentTarget.value),
+      },
+      ...options.map(([optionValue, optionLabel]) =>
+        el('option', {
+          value: optionValue,
+          selected: optionValue === value,
+          text: optionLabel,
+        }),
+      ),
+    );
+    return el(
+      'label',
+      { class: 'filter-field' },
+      el('span', { class: 'filter-label', text: label }),
+      select,
+    );
+  }
+
+  function loadMoreControl(hasMore, onLoadMore) {
+    if (!hasMore) {
+      return null;
+    }
+    return el(
+      'div',
+      { class: 'load-more' },
+      makeButton({
+        label: '加载更多',
+        iconName: 'plus',
+        variant: 'subtle',
+        onClick: onLoadMore,
+      }),
+    );
+  }
+
+  function renderExplore(data, view) {
+    const query = (view.q || '').trim();
+    const search = catalogSearch({
+      value: view.q || '',
+      placeholder: '搜索商家名称或 slug',
+      onSubmit: (value) => {
+        view.q = value;
+        view.limit = PAGE_SIZE;
+        loadCurrent({ focus: false });
+      },
+    });
     const list = data.merchants.length
-      ? el('section', { class: 'section' }, sectionHead('商家', `${data.merchants.length} 个`), el('div', { class: 'stack' }, ...data.merchants.map(merchantCard)))
+      ? el(
+          'section',
+          { class: 'section' },
+          sectionHead(
+            '商家',
+            data.hasMore ? `已显示 ${data.merchants.length}+ 个` : `${data.merchants.length} 个`,
+          ),
+          el('div', { class: 'stack' }, ...data.merchants.map(merchantCard)),
+          loadMoreControl(data.hasMore, () => {
+            view.limit = pageLimit(view) + PAGE_SIZE;
+            loadCurrent({ preserveScroll: true, focus: false });
+          }),
+        )
       : el(
           'div',
           { class: 'section' },
           emptyState({
             iconName: 'store',
-            title: '还没有可用商家',
-            text: '管理员添加商家后，它们会出现在这里。',
-            actionLabel: '刷新',
+            title: query ? '没有匹配的商家' : '还没有可用商家',
+            text: query
+              ? `没有名称或 slug 匹配“${query}”的商家。`
+              : '管理员添加商家后，它们会出现在这里。',
+            actionLabel: query ? '清除搜索' : '刷新',
             actionIcon: 'refresh',
-            onAction: () => loadCurrent({ preserveScroll: true, focus: false }),
+            onAction: () => {
+              if (query) {
+                view.q = '';
+                view.limit = PAGE_SIZE;
+              }
+              loadCurrent({ focus: false });
+            },
           }),
         );
     return fragment(
@@ -793,6 +1050,7 @@
         title: '选择要盯的商家',
         subtitle: '只在明确确认的「缺货 → 有货」时通知你。',
       }),
+      el('div', { class: 'catalog-tools' }, search),
       list,
       el('p', {
         class: 'footnote',
@@ -858,8 +1116,66 @@
     return notice({ tone: 'warning', iconName: 'alert', text });
   }
 
-  function renderSource(data) {
+  function renderSource(data, view) {
     const { detail } = data;
+    const query = (view.q || '').trim();
+    const status = view.status || 'all';
+    const hasFilter = Boolean(query) || status !== 'all';
+    const clearFilters = () => {
+      view.q = '';
+      view.status = 'all';
+      view.sort = 'recent';
+      view.limit = PAGE_SIZE;
+      loadCurrent({ focus: false });
+    };
+    const tools = el(
+      'div',
+      { class: 'catalog-tools' },
+      catalogSearch({
+        value: view.q || '',
+        placeholder: '搜索商品名称或外部 ID',
+        onSubmit: (value) => {
+          view.q = value;
+          view.limit = PAGE_SIZE;
+          loadCurrent({ focus: false });
+        },
+      }),
+      el(
+        'div',
+        { class: 'filter-row' },
+        catalogSelect({
+          label: '库存状态',
+          value: status,
+          options: [
+            ['all', '全部'],
+            ['in_stock', '有货'],
+            ['out_of_stock', '缺货'],
+            ['unknown', '未知'],
+          ],
+          onChange: (value) => {
+            view.status = value;
+            view.limit = PAGE_SIZE;
+            loadCurrent({ preserveScroll: true, focus: false });
+          },
+        }),
+        catalogSelect({
+          label: '排序',
+          value: view.sort || 'recent',
+          options: [
+            ['recent', '最近确认'],
+            ['name', '名称 A–Z'],
+            ['name_desc', '名称 Z–A'],
+            ['stock', '有货优先'],
+            ['quantity', '库存数量'],
+          ],
+          onChange: (value) => {
+            view.sort = value;
+            view.limit = PAGE_SIZE;
+            loadCurrent({ preserveScroll: true, focus: false });
+          },
+        }),
+      ),
+    );
     return fragment(
       pageHeader({
         back: state.history.length > 0,
@@ -872,21 +1188,34 @@
         { class: 'sb-actions' },
         targetSubscriptionButton('source', detail.source.id, '订阅该品类', data.subscriptions),
       ),
+      tools,
       el(
         'section',
         { class: 'section' },
         sourceHealthNotice(detail.source),
-        sectionHead('商品', `${detail.offers.length} 个`),
+        sectionHead(
+          '商品',
+          data.hasMore ? `已显示 ${detail.offers.length}+ 个` : `${detail.offers.length} 个`,
+        ),
         detail.offers.length
           ? el(
               'div',
               { class: 'stack' },
               ...detail.offers.map((offer) => offerCard(offer, data.subscriptions)),
+              loadMoreControl(data.hasMore, () => {
+                view.limit = pageLimit(view) + PAGE_SIZE;
+                loadCurrent({ preserveScroll: true, focus: false });
+              }),
             )
           : emptyState({
               iconName: 'package',
-              title: '暂无可识别商品',
-              text: '这个品类下还没有可浏览的商品。',
+              title: hasFilter ? '没有符合条件的商品' : '暂无可识别商品',
+              text: hasFilter
+                ? '调整搜索词、库存状态或排序后重试。'
+                : '这个品类下还没有可浏览的商品。',
+              actionLabel: hasFilter ? '清除筛选' : undefined,
+              actionIcon: hasFilter ? 'refresh' : undefined,
+              onAction: hasFilter ? clearFilters : undefined,
             }),
       ),
       el('p', {
@@ -896,24 +1225,198 @@
     );
   }
 
-  function renderSubscriptions(data) {
+  function renderOffer(data) {
+    const { offer } = data;
+    const status = statusInfo(offer.stock_state);
+    const meta = [];
+    if (offer.price_text) {
+      meta.push(el('span', { class: 'meta-item', text: offer.price_text }));
+    }
+    if (offer.stock_quantity !== null && offer.stock_quantity !== undefined) {
+      meta.push(el('span', { class: 'meta-item', text: `库存 ${offer.stock_quantity}` }));
+    }
+    meta.push(
+      el('span', {
+        class: 'meta-item',
+        text: `最近确认 ${formatTime(offer.last_verified_at)}`,
+      }),
+    );
+    const actions = [];
+    const url = safeHttpUrl(offer.url);
+    if (url) {
+      actions.push(makeLinkButton({ label: '商品页', href: url, iconName: 'external-link' }));
+    }
+    actions.push(targetSubscriptionButton('offer', offer.id, '订阅', data.subscriptions));
+    return fragment(
+      pageHeader({
+        back: state.history.length > 0,
+        eyebrow: '商品历史',
+        title: offer.name,
+        subtitle: '查看确认库存与价格变化时间线。',
+      }),
+      el('div', { class: 'sb-actions' }, ...actions),
+      el(
+        'section',
+        { class: 'section' },
+        el(
+          'article',
+          { class: 'card offer-card' },
+          el(
+            'div',
+            { class: 'offer-head' },
+            el('h3', { class: 'offer-title', text: offer.name }),
+            el(
+              'span',
+              { class: `status-badge ${status.className}` },
+              el('span', { class: 'status-dot', 'aria-hidden': 'true' }),
+              status.label,
+            ),
+          ),
+          el('div', { class: 'offer-meta' }, ...meta),
+        ),
+      ),
+      el(
+        'section',
+        { class: 'section' },
+        sectionHead('历史记录', `${data.history.length} 条`),
+        data.history.length
+          ? el(
+              'div',
+              { class: 'history-list' },
+              ...data.history.map((item, index) =>
+                historyCard(
+                  item,
+                  data.history[index + 1],
+                  index === data.history.length - 1 && data.history.length < 100,
+                ),
+              ),
+            )
+          : emptyState({
+              iconName: 'clock',
+              title: '暂无历史记录',
+              text: '下一次确认的库存或价格变化会出现在这里。',
+            }),
+      ),
+      el('p', {
+        class: 'footnote',
+        text: '历史记录只保存在 TGMO 数据库中，不代表商家的完整库存或价格历史。',
+      }),
+    );
+  }
+
+  function renderSubscriptions(data, view) {
+    const query = (view.q || '').trim().toLowerCase();
+    const status = view.status || 'all';
+    const hasFilter = Boolean(query) || status !== 'all';
+    const filtered = data.subscriptions.filter((subscription) => {
+      const matchesQuery =
+        !query ||
+        subscription.title.toLowerCase().includes(query) ||
+        String(subscription.id).includes(query);
+      const matchesStatus =
+        status === 'all' ||
+        (status === 'enabled' && subscription.enabled) ||
+        (status === 'paused' && !subscription.enabled) ||
+        (status === 'unavailable' && !subscription.available);
+      return matchesQuery && matchesStatus;
+    });
+    const clearFilters = () => {
+      view.q = '';
+      view.status = 'all';
+      loadCurrent({ focus: false });
+    };
+    const tools = data.subscriptions.length
+      ? el(
+          'div',
+          { class: 'catalog-tools' },
+          catalogSearch({
+            value: view.q || '',
+            placeholder: '搜索订阅标题或 ID',
+            onSubmit: (value) => {
+              view.q = value;
+              loadCurrent({ focus: false });
+            },
+          }),
+          el(
+            'div',
+            { class: 'filter-row' },
+            catalogSelect({
+              label: '订阅状态',
+              value: status,
+              options: [
+                ['all', '全部'],
+                ['enabled', '启用中'],
+                ['paused', '已暂停'],
+                ['unavailable', '目标不可用'],
+              ],
+              onChange: (value) => {
+                view.status = value;
+                loadCurrent({ preserveScroll: true, focus: false });
+              },
+            }),
+          ),
+        )
+      : null;
+    const batchActions = data.subscriptions.length
+      ? (() => {
+          const pausable = data.subscriptions.filter((subscription) => subscription.enabled).length;
+          const resumable = data.subscriptions.length - pausable;
+          const pauseAll = makeButton({
+            label: `暂停全部${pausable ? ` (${pausable})` : ''}`,
+            iconName: 'pause',
+            variant: 'subtle',
+            compact: true,
+            onClick: (event) => setAllSubscriptions(false, event.currentTarget),
+          });
+          pauseAll.disabled = !pausable;
+          const resumeAll = makeButton({
+            label: `恢复全部${resumable ? ` (${resumable})` : ''}`,
+            iconName: 'play',
+            variant: 'subtle',
+            compact: true,
+            onClick: (event) => setAllSubscriptions(true, event.currentTarget),
+          });
+          resumeAll.disabled = !resumable;
+          return el('div', { class: 'bulk-actions' }, pauseAll, resumeAll);
+        })()
+      : null;
     return fragment(
       pageHeader({
         eyebrow: '个人订阅',
         title: '我的订阅',
         subtitle: '暂停、恢复或取消你的补货通知。',
       }),
+      tools,
+      batchActions,
       data.subscriptions.length
-        ? el(
-            'section',
-            { class: 'section' },
-            sectionHead('订阅列表', `${data.subscriptions.length} 条`),
-            el(
+        ? filtered.length
+          ? el(
+              'section',
+              { class: 'section' },
+              sectionHead(
+                '订阅列表',
+                hasFilter
+                  ? `${filtered.length} / ${data.subscriptions.length} 条`
+                  : `${filtered.length} 条`,
+              ),
+              el(
+                'div',
+                { class: 'stack' },
+                ...filtered.map(subscriptionCard),
+              ),
+            )
+          : el(
               'div',
-              { class: 'stack' },
-              ...data.subscriptions.map(subscriptionCard),
-            ),
-          )
+              { class: 'section' },
+              emptyState({
+                iconName: 'bookmark',
+                title: '没有符合条件的订阅',
+                text: '调整搜索词或订阅状态后重试。',
+                actionLabel: '清除筛选',
+                actionIcon: 'refresh',
+                onAction: clearFilters,
+              }),
+            )
         : emptyState({
             iconName: 'bookmark',
             title: '还没有订阅',
@@ -931,13 +1434,15 @@
 
   function renderView(view, data) {
     if (view.name === 'explore') {
-      viewEl.replaceChildren(renderExplore(data));
+      viewEl.replaceChildren(renderExplore(data, view));
     } else if (view.name === 'subscriptions') {
-      viewEl.replaceChildren(renderSubscriptions(data));
+      viewEl.replaceChildren(renderSubscriptions(data, view));
     } else if (view.name === 'merchant') {
       viewEl.replaceChildren(renderMerchant(data));
     } else if (view.name === 'source') {
-      viewEl.replaceChildren(renderSource(data));
+      viewEl.replaceChildren(renderSource(data, view));
+    } else if (view.name === 'offer') {
+      viewEl.replaceChildren(renderOffer(data));
     }
   }
 
@@ -1123,7 +1628,7 @@
         return;
       }
       state.history = [];
-      state.current = { name: 'explore' };
+      state.current = { name: 'explore', q: '', limit: PAGE_SIZE };
       setGated(false);
       await loadCurrent();
     } catch (error) {
