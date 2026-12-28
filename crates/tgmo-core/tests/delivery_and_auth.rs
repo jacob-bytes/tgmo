@@ -1081,14 +1081,14 @@ async fn admin_web_login_tokens_are_hashed_single_use_and_sessions_are_revocable
     assert!(used_at.is_none());
 
     let session = accounts
-        .admin_exchange_web_login(&token, 3_600, t0)
+        .admin_exchange_web_login(&token, 3_600, 5, t0)
         .await
         .unwrap()
         .expect("first exchange must succeed");
     assert_eq!(session.admin_user_id, ADMIN_ID);
     assert!(
         accounts
-            .admin_exchange_web_login(&token, 3_600, t0)
+            .admin_exchange_web_login(&token, 3_600, 5, t0)
             .await
             .unwrap()
             .is_none(),
@@ -1133,7 +1133,7 @@ async fn admin_web_login_tokens_are_hashed_single_use_and_sessions_are_revocable
         .await
         .unwrap();
     let second = accounts
-        .admin_exchange_web_login(&second_token, 3_600, t0)
+        .admin_exchange_web_login(&second_token, 3_600, 5, t0)
         .await
         .unwrap()
         .expect("second exchange must succeed");
@@ -1156,12 +1156,73 @@ async fn admin_web_login_tokens_are_hashed_single_use_and_sessions_are_revocable
         .unwrap();
     assert!(
         accounts
-            .admin_exchange_web_login(&expired_token, 3_600, t0 + Duration::seconds(61))
+            .admin_exchange_web_login(&expired_token, 3_600, 5, t0 + Duration::seconds(61))
             .await
             .unwrap()
             .is_none(),
         "an expired login token must be rejected"
     );
+}
+
+#[sqlx::test]
+async fn admin_web_enforces_session_limit_and_can_revoke_all_sessions(pool: PgPool) {
+    let config = base_config();
+    let store = Store::new(pool.clone());
+    let accounts = AccountsService::new(store, &config);
+    let t0 = now();
+    let mut session_tokens = Vec::new();
+    for second in 0..4_i64 {
+        let token = accounts
+            .admin_create_web_login(ADMIN_ID, 300, t0 + Duration::seconds(second))
+            .await
+            .unwrap();
+        let session = accounts
+            .admin_exchange_web_login(&token, 3_600, 2, t0 + Duration::seconds(second))
+            .await
+            .unwrap()
+            .unwrap();
+        session_tokens.push(session.session_token);
+    }
+    assert!(
+        accounts
+            .admin_restore_web_session(&session_tokens[0], t0 + Duration::seconds(4))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        accounts
+            .admin_restore_web_session(&session_tokens[1], t0 + Duration::seconds(4))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        accounts
+            .admin_restore_web_session(&session_tokens[2], t0 + Duration::seconds(4))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let revoked = accounts
+        .admin_revoke_all_web_sessions(ADMIN_ID, t0 + Duration::seconds(5))
+        .await
+        .unwrap();
+    assert_eq!(revoked, 2);
+    assert!(
+        accounts
+            .admin_restore_web_session(&session_tokens[3], t0 + Duration::seconds(6))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_audit WHERE action = 'admin.sessions.revoke_all'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
 }
 
 #[sqlx::test]
@@ -1628,6 +1689,54 @@ async fn channel_binding_requires_verified_permissions_and_admin_rights(pool: Pg
         .await
         .unwrap_err();
     assert!(matches!(missing, ServiceError::NotFound(_)));
+
+    let denied_disable = accounts
+        .admin_disable_channel(1001, -1001, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied_disable, ServiceError::Unauthorized));
+    accounts
+        .admin_disable_channel(ADMIN_ID, -1001, t0)
+        .await
+        .unwrap();
+    let channel: (bool, bool) = sqlx::query_as(
+        "SELECT enabled, permission_ok FROM channels WHERE telegram_chat_id = -1001",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(channel, (false, true));
+    assert!(
+        accounts
+            .admin_list_channels(ADMIN_ID)
+            .await
+            .unwrap()
+            .iter()
+            .all(|binding| !binding.channel_enabled)
+    );
+    accounts
+        .admin_enable_channel(ADMIN_ID, -1001, t0)
+        .await
+        .unwrap();
+    let channel_enabled: bool =
+        sqlx::query_scalar("SELECT enabled FROM channels WHERE telegram_chat_id = -1001")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(channel_enabled);
+    let missing_disable = accounts
+        .admin_disable_channel(ADMIN_ID, -1999, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_disable, ServiceError::NotFound(_)));
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM admin_audit WHERE action IN ('channel.disable', 'channel.enable') ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(actions.iter().any(|action| action == "channel.disable"));
+    assert!(actions.iter().any(|action| action == "channel.enable"));
 }
 
 #[sqlx::test]

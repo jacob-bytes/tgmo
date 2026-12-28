@@ -210,7 +210,7 @@ npm ci
 npm run test:web
 ```
 
-当前 108 项 Rust 测试通过，另有 1 项默认 ignored 的实时站点 smoke test；此外还有 4 项 Node/jsdom 前端交互测试和安装器脚本测试。M3 初始切片包含：
+当前 112 项 Rust 测试通过，另有 1 项默认 ignored 的实时站点 smoke test；此外还有 4 项 Node/jsdom 前端交互测试和安装器脚本测试。M3 初始切片包含：
 
 - 4 项 `telegram_auth` 单元测试：包含 `signature` 字段的正确签名、逐字段篡改、缺失 hash、重复字段、过期时间和未来时间。
 - 1 项 Mini App API 集成测试：无 header、错误 Token、过期 `initData` 返回 401；未注册用户的 `/api/me` 不创建用户且目录返回 403；已注册用户的目录、订阅新增/查询/暂停/删除、`/healthz`/`/readyz` 和 CSP 响应头。
@@ -230,7 +230,7 @@ npm run test:web
 - 可选 `/metrics` 测试覆盖未配置时 404、Bearer Token 错误时 401、正确 Token 返回 Prometheus 文本、`no-store` 和不泄露数据库连接串。
 - 前端 jsdom 测试覆盖启动、商家分页、搜索、状态筛选、商品历史（包括库存转换和价格前后值差值提示）、订阅搜索/状态筛选/取消撤销以及订阅批量暂停/恢复；安装器测试覆盖版本比较、端口校验、升级备份和失败回滚文件操作。
 - Bot 回调测试覆盖带页码的浏览/订阅回调、页码必须是正整数以及旧回调默认第 1 页；管理员列表测试覆盖每页数量、上一页/下一页提示和超范围页码夹取；前端测试同时覆盖订阅批量暂停/恢复。
-- Admin Web 测试覆盖一次性登录 token 的哈希/过期/重复兑换、管理员被移除后的会话拒绝、会话撤销、Cookie 属性、未登录/错误 CSRF、添加/停用/删除商家与数据源、管理员审计、`test_source` 不写入数据库，以及登录页和 Admin Web 页面的 jsdom 交互。部署说明见 [operations-admin.md](operations-admin.md)。
+- Admin Web 测试覆盖一次性登录 token 的哈希/过期/重复兑换、管理员被移除后的会话拒绝、会话上限/撤销全部/会话撤销、登录兑换限流、Cookie 属性、未登录/错误 CSRF、添加/停用/删除商家与数据源、频道绑定/解绑/启停与验证不可用路径、管理员审计、`test_source` 不写入数据库，以及登录页和 Admin Web 页面的 jsdom 交互。部署说明见 [operations-admin.md](operations-admin.md)。
 
 本次实现还用真实本地 HTTP 进程做了手工冒烟：使用合成测试 Token、独立 PostgreSQL 数据库和签名测试数据验证了健康检查、静态资源、安全响应头、`/api/me`、目录、未注册 403、订阅全生命周期和 204 响应。随后用无头 Chrome 和 Telegram SDK 测试桩走通了商家、品类、商品浏览，订阅、暂停、取消，未注册提示页，返回导航，390px 和 320px 宽度及深色主题；测试中没有页面异常、控制台错误或横向溢出。该浏览器测试使用注入的测试 `initData`，不是真实 Telegram 客户端。
 

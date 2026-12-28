@@ -262,6 +262,7 @@ Admin Web 不建立独立管理员身份，只把配置中的数字 Telegram 管
 
 - 登录 token 默认 5 分钟过期、只能使用一次；创建时清理过期记录，数据库不保存明文 token。
 - 管理员会话默认 8 小时绝对过期；每个管理请求都从 Cookie 解析原始 token，哈希后查表，并重新确认 `admin_user_id` 仍在 `TGMO_ADMIN_IDS` 中。
+- 每个管理员默认最多保留 5 个并发会话（`TGMO_ADMIN_MAX_SESSIONS` 可配置）；创建新会话时同事务淘汰最旧会话。“退出全部会话”删除该管理员的全部会话并写入 `admin.sessions.revoke_all` 审计。
 - 注销删除当前会话记录并清除 Cookie；管理员从配置中移除后，既有会话不能再访问管理 API。
 - Admin Web 不读取用户私聊内容，不保存 Telegram 用户资料副本，也不在数据库中保存 Bot Token、数据库连接串或密钥。
 - `tgmo prune` 当前不删除这两张表；过期会话和登录 token 在后续登录/创建时清理，长期运行应结合会话量和保留策略评估。

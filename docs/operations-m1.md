@@ -65,7 +65,7 @@ sudo bash /tmp/tgmo-install.sh
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
 sudo bash /tmp/tgmo-install.sh --with-web --web-port 18080
 sudo bash /tmp/tgmo-install.sh --with-admin-web --admin-web-url https://admin.example.com
-sudo bash /tmp/tgmo-install.sh --version v0.1.4   # 替换为实际 tag
+sudo bash /tmp/tgmo-install.sh --version v0.1.5   # 替换为实际 tag
 sudo bash /tmp/tgmo-install.sh --upgrade
 sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 ```
@@ -255,12 +255,14 @@ systemd 从 `/etc/tgmo/tgmo.env` 读取这些变量；本地 Cargo 从项目根�
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `DATABASE_URL` | 无，必填 | PostgreSQL 连接串 |
-| `TELEGRAM_BOT_TOKEN` | 无，`bot`/`worker`/`web` 必填 | 不写入仓库；生产环境用权限受限的 env 文件注入 |
+| `TELEGRAM_BOT_TOKEN` | 无，`bot`/`worker`/`web` 必填 | 不写入仓库；生产环境用权限受限的 env 文件注入。Admin Web 可选读取它用于频道绑定/重新启用的 Telegram 验证 |
 | `TGMO_ADMIN_IDS` | 空 | 逗号分隔的数字 Telegram 用户 ID；空表示没有管理员，不会被猜测为“所有人都是管理员” |
 | `TGMO_ADMIN_WEB_BIND` | `127.0.0.1:8081` | 可选 Admin Web 监听地址；默认仅回环 |
 | `TGMO_ADMIN_WEB_URL` | 无 | Admin Web 浏览器基地址；`admin-web` 启动必填，Bot `/admin web` 也用它生成登录链接。非回环主机必须 https |
 | `TGMO_ADMIN_LOGIN_TTL_SECONDS` | `300` | 一次性管理员登录链接有效期，60–3600 秒 |
 | `TGMO_ADMIN_SESSION_TTL_SECONDS` | `43200` | 管理员浏览器会话绝对有效期，300–604800 秒 |
+| `TGMO_ADMIN_MAX_SESSIONS` | `5` | 每个管理员保留的浏览器会话上限，1–50 |
+| `TGMO_ADMIN_LOGIN_RATE_LIMIT` | `20` | 登录兑换接口每 60 秒的全局尝试上限，1–600 |
 | `TGMO_FETCH_TIMEOUT_SECONDS` | 25 | 单次 HTTP 请求超时 |
 | `TGMO_MAX_RESPONSE_BYTES` | 2097152 | 响应体上限 |
 | `TGMO_FETCH_DOMAIN_INTERVAL_MS` | 1000 | 同一 host 的请求最小间隔 |
@@ -306,7 +308,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 ```
 
-M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 和 Admin Web 切片，共 108 项 Rust 测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证) 与 [Admin Web 运行说明](operations-admin.md)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、立即退订取消、队列取代、租约恢复、数据源管理、诊断、单实例锁、商品历史、Telegram `initData` 校验、Mini App 搜索/分页/历史、Admin Web 会话/CSRF、Bot 列表分页与回复限速、消息长度边界等路径。
+M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 和 Admin Web 切片，共 112 项 Rust 测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证) 与 [Admin Web 运行说明](operations-admin.md)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、立即退订取消、队列取代、租约恢复、数据源管理、诊断、单实例锁、商品历史、Telegram `initData` 校验、Mini App 搜索/分页/历史、Admin Web 会话/CSRF/频道操作/限流、Bot 列表分页与回复限速、消息长度边界等路径。
 
 真实站点 smoke test（会产生一次公网请求并遵守 robots.txt）：
 

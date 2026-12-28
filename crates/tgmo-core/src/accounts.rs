@@ -624,6 +624,31 @@ impl AccountsService {
         Ok(())
     }
 
+    pub async fn admin_disable_channel(
+        &self,
+        actor_user_id: i64,
+        channel_chat_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if channel_chat_id >= 0 {
+            return Err(ServiceError::InvalidInput(
+                "channel chat ID must be the negative numeric Telegram channel ID".to_owned(),
+            ));
+        }
+        let removed = self
+            .store
+            .admin_disable_channel(actor_user_id, channel_chat_id, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if removed.is_none() {
+            return Err(ServiceError::NotFound(format!(
+                "channel not found: {channel_chat_id}; bind it first"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn admin_list_channels(
         &self,
         actor_user_id: i64,
@@ -669,6 +694,7 @@ impl AccountsService {
         &self,
         raw_token: &str,
         session_ttl_seconds: u64,
+        max_sessions: u64,
         now: DateTime<Utc>,
     ) -> Result<Option<AdminWebSession>, ServiceError> {
         if !admin_auth::token_has_expected_shape(raw_token) {
@@ -679,8 +705,16 @@ impl AccountsService {
                 "admin session TTL must be between 300 and 604800 seconds".to_owned(),
             ));
         }
+        if !(1..=50).contains(&max_sessions) {
+            return Err(ServiceError::InvalidInput(
+                "admin session limit must be between 1 and 50".to_owned(),
+            ));
+        }
         let session_ttl_seconds = i64::try_from(session_ttl_seconds).map_err(|_| {
             ServiceError::InvalidInput("admin session TTL is out of range".to_owned())
+        })?;
+        let max_sessions = i64::try_from(max_sessions).map_err(|_| {
+            ServiceError::InvalidInput("admin session limit is out of range".to_owned())
         })?;
         let Some(admin_user_id) = self
             .store
@@ -703,6 +737,7 @@ impl AccountsService {
                 &csrf_token,
                 now,
                 expires_at,
+                max_sessions,
             )
             .await
             .map_err(ServiceError::Internal)?;
@@ -752,6 +787,18 @@ impl AccountsService {
                 .map_err(ServiceError::Internal)?;
         }
         Ok(())
+    }
+
+    pub async fn admin_revoke_all_web_sessions(
+        &self,
+        actor_user_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        self.store
+            .delete_admin_sessions_for_admin(actor_user_id, now)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn admin_recent_audit(

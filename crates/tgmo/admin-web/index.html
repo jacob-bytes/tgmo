@@ -16,6 +16,7 @@
       <div class="topbar-actions">
         <span id="admin-identity" class="identity">正在验证会话…</span>
         <button id="refresh-button" class="btn btn-quiet" type="button">刷新</button>
+        <button id="revoke-all-button" class="btn btn-danger" type="button">退出全部会话</button>
         <button id="logout-button" class="btn btn-danger" type="button">退出</button>
       </div>
     </header>
@@ -126,6 +127,29 @@
               <h2>频道绑定</h2>
             </div>
           </div>
+          <div id="channel-verification-notice" class="notice notice-info" hidden></div>
+          <form id="channel-form" class="channel-form">
+            <label>
+              <span>频道数字 ID</span>
+              <input name="channel_chat_id" type="number" required placeholder="-1001234567890" />
+            </label>
+            <label>
+              <span>目标类型</span>
+              <select name="target_kind" required>
+                <option value="merchant">商家</option>
+                <option value="source">数据源/品类</option>
+                <option value="offer">商品</option>
+              </select>
+            </label>
+            <label>
+              <span>目标 ID</span>
+              <input name="target_id" type="number" required min="1" placeholder="例如 1" />
+            </label>
+            <div class="form-actions">
+              <button class="btn btn-primary" type="submit">绑定频道</button>
+            </div>
+          </form>
+          <p class="panel-hint">目标 ID 使用页面中的数字 ID：商家、数据源或商品。绑定和重新启用频道需要 Admin Web 进程配置 TELEGRAM_BOT_TOKEN。</p>
           <div id="channels" class="compact-list"></div>
         </div>
         <div>

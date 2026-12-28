@@ -153,12 +153,14 @@ test('Admin Web renders status, previews a source, adds a merchant, and updates 
         action: 'merchant.add',
         target_type: 'merchant',
         target_id: 'kumo',
-        details: {},
+        details: { merchant_id: 1, slug: 'kumo' },
         created_at: '2026-12-27T23:00:00Z',
       },
     ],
+    channel_verification_available: true,
   };
   const window = createWindow(indexHtml, 'https://admin.test/');
+  window.confirm = () => true;
   const calls = [];
   window.fetch = async (requestPath, options = {}) => {
     const url = new URL(requestPath, 'https://admin.test');
@@ -207,6 +209,43 @@ test('Admin Web renders status, previews a source, adds a merchant, and updates 
       status.sources[0].interval_seconds = body.interval_seconds;
       return emptyResponse();
     }
+    if (url.pathname === '/api/admin/channels/bind' && method === 'POST') {
+      const bindingId =
+        Math.max(0, ...status.channels.map((channel) => channel.binding_id)) + 1;
+      status.channels.push({
+        binding_id: bindingId,
+        channel_chat_id: body.channel_chat_id,
+        title: 'TGMO Deals',
+        channel_enabled: true,
+        permission_ok: true,
+        target_kind: body.target_kind,
+        target_title: body.target_id === 1 ? 'Kumo Cloud' : 'Web Demo',
+      });
+      return jsonResponse({ id: bindingId });
+    }
+    const channelToggleMatch = /^\/api\/admin\/channels\/(-?\d+)\/enabled$/.exec(url.pathname);
+    if (channelToggleMatch && method === 'POST') {
+      const channelId = Number(channelToggleMatch[1]);
+      for (const channel of status.channels) {
+        if (channel.channel_chat_id === channelId) {
+          channel.channel_enabled = Boolean(body.enabled);
+        }
+      }
+      return emptyResponse();
+    }
+    const unbindMatch = /^\/api\/admin\/channels\/bindings\/(\d+)$/.exec(url.pathname);
+    if (unbindMatch && method === 'DELETE') {
+      const index = status.channels.findIndex(
+        (channel) => channel.binding_id === Number(unbindMatch[1]),
+      );
+      if (index >= 0) {
+        status.channels.splice(index, 1);
+      }
+      return emptyResponse();
+    }
+    if (url.pathname === '/api/admin/sessions/revoke-all' && method === 'POST') {
+      return emptyResponse();
+    }
     return jsonResponse({ code: 'not_found', message: 'not found' }, 404);
   };
 
@@ -222,6 +261,7 @@ test('Admin Web renders status, previews a source, adds a merchant, and updates 
   assert.ok(document.getElementById('channels').textContent.includes('TGMO Deals'));
   assert.equal(document.getElementById('stat-queue').textContent, '2 / 1');
   assert.ok(document.getElementById('audit').textContent.includes('merchant.add'));
+  assert.ok(document.getElementById('audit').textContent.includes('"slug": "kumo"'));
 
   const merchantForm = document.getElementById('merchant-form');
   merchantForm.elements.slug.value = 'web-demo';
@@ -278,4 +318,97 @@ test('Admin Web renders status, previews a source, adds a merchant, and updates 
   );
   const intervalCall = calls.find((call) => call.path === '/api/admin/sources/7/interval');
   assert.equal(intervalCall.headers['X-CSRF-Token'], 'csrf-token');
+
+  const channelForm = document.getElementById('channel-form');
+  channelForm.elements.channel_chat_id.value = '-1001234567890';
+  channelForm.elements.target_kind.value = 'merchant';
+  channelForm.elements.target_id.value = '2';
+  channelForm.dispatchEvent(
+    new window.Event('submit', { bubbles: true, cancelable: true }),
+  );
+  await waitFor(
+    () =>
+      calls.some(
+        (call) =>
+          call.path === '/api/admin/channels/bind' &&
+          call.body &&
+          call.body.target_id === 2,
+      ),
+    'binding a channel did not send the expected request',
+  );
+  assert.equal(status.channels.length, 2);
+  await waitFor(
+    () => document.querySelectorAll('.channel-binding').length === 2,
+    'the channel binding was not reloaded into the list',
+  );
+
+  const disableChannel = Array.from(document.querySelectorAll('#channels button')).find(
+    (button) => button.textContent.trim() === '停用频道',
+  );
+  disableChannel.click();
+  await waitFor(
+    () =>
+      status.channels.every((channel) => !channel.channel_enabled) &&
+      calls.some(
+        (call) =>
+          call.path === '/api/admin/channels/-1001234567890/enabled' &&
+          call.body &&
+          call.body.enabled === false,
+      ) &&
+      Array.from(document.querySelectorAll('#channels button')).some(
+        (button) => button.textContent.trim() === '启用频道',
+      ),
+    'disabling a channel did not send the expected request',
+  );
+  const enableChannel = Array.from(document.querySelectorAll('#channels button')).find(
+    (button) => button.textContent.trim() === '启用频道',
+  );
+  assert.ok(enableChannel, 'disabled channel should show an enable action');
+  enableChannel.click();
+  await waitFor(
+    () =>
+      status.channels.every((channel) => channel.channel_enabled) &&
+      calls.some(
+        (call) =>
+          call.path === '/api/admin/channels/-1001234567890/enabled' &&
+          call.body &&
+          call.body.enabled === true,
+      ) &&
+      Array.from(document.querySelectorAll('#channels button')).some(
+        (button) => button.textContent.trim() === '停用频道',
+      ),
+    'enabling a channel did not send the expected request',
+  );
+
+  const kumoBinding = Array.from(document.querySelectorAll('.channel-binding')).find(
+    (binding) => binding.textContent.includes('Kumo Cloud'),
+  );
+  assert.ok(kumoBinding, 'the existing channel binding must be rendered');
+  const unbindButton = kumoBinding.querySelector('button');
+  unbindButton.click();
+  await waitFor(
+    () =>
+      calls.some(
+        (call) =>
+          call.method === 'DELETE' &&
+          call.path === '/api/admin/channels/bindings/3' &&
+          call.body &&
+          call.body.confirm === true,
+      ),
+    'unbinding a channel did not send the expected request',
+  );
+  await waitFor(
+    () => document.querySelectorAll('.channel-binding').length === 1,
+    'the unbound channel binding was not removed from the list',
+  );
+
+  document.getElementById('revoke-all-button').click();
+  await waitFor(
+    () =>
+      calls.some(
+        (call) =>
+          call.path === '/api/admin/sessions/revoke-all' && call.method === 'POST',
+      ),
+    'revoke-all did not send the expected request',
+  );
 });

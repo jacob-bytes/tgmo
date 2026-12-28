@@ -2287,6 +2287,65 @@ impl Store {
         Ok(updated.is_some())
     }
 
+    /// Administratively pause a channel without claiming a Telegram permission
+    /// failure. Pending channel deliveries are canceled because the channel is
+    /// no longer enabled; re-enabling still requires Telegram verification.
+    pub async fn admin_disable_channel(
+        &self,
+        admin_user_id: i64,
+        channel_chat_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>> {
+        let mut tx = self.pool.begin().await?;
+        let title: Option<String> =
+            sqlx::query_scalar("SELECT title FROM channels WHERE telegram_chat_id = $1 FOR UPDATE")
+                .bind(channel_chat_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("locking channel for administrative disable")?;
+        let Some(title) = title else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE channels SET enabled = FALSE, updated_at = $2 WHERE telegram_chat_id = $1",
+        )
+        .bind(channel_chat_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .context("administratively disabling channel")?;
+        sqlx::query(
+            r#"
+            UPDATE deliveries
+            SET status = 'canceled',
+                locked_until = NULL,
+                last_error_kind = 'channel_disabled',
+                last_error_at = $2
+            WHERE destination_kind = 'channel'
+              AND destination_chat_id = $1
+              AND status = 'pending'
+            "#,
+        )
+        .bind(channel_chat_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .context("canceling pending deliveries for a disabled channel")?;
+        write_admin_audit(
+            &mut tx,
+            admin_user_id,
+            "channel.disable",
+            "channel",
+            &channel_chat_id.to_string(),
+            json!({"title": title}),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(title))
+    }
+
     pub async fn list_channel_bindings(&self) -> Result<Vec<ChannelBindingSummary>> {
         sqlx::query_as::<_, ChannelBindingSummary>(
             r#"
@@ -2416,9 +2475,11 @@ impl Store {
         csrf_token: &str,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
+        max_sessions: i64,
     ) -> Result<i64> {
         self.prune_expired_admin_auth(now).await?;
-        sqlx::query_scalar::<_, i64>(
+        let mut tx = self.pool.begin().await?;
+        let id = sqlx::query_scalar::<_, i64>(
             r#"
             INSERT INTO admin_sessions (
                 admin_user_id, session_hash, csrf_token, created_at, expires_at
@@ -2432,9 +2493,29 @@ impl Store {
         .bind(csrf_token)
         .bind(now)
         .bind(expires_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .context("creating admin session")
+        .context("creating admin session")?;
+        sqlx::query(
+            r#"
+            DELETE FROM admin_sessions
+            WHERE admin_user_id = $1
+              AND id NOT IN (
+                  SELECT id
+                  FROM admin_sessions
+                  WHERE admin_user_id = $1
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT $2
+              )
+            "#,
+        )
+        .bind(admin_user_id)
+        .bind(max_sessions)
+        .execute(&mut *tx)
+        .await
+        .context("enforcing admin session limit")?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     pub async fn admin_session_by_hash(
@@ -2465,6 +2546,34 @@ impl Store {
             .context("revoking admin session")?
             .rows_affected();
         Ok(deleted > 0)
+    }
+
+    pub async fn delete_admin_sessions_for_admin(
+        &self,
+        admin_user_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let deleted = sqlx::query("DELETE FROM admin_sessions WHERE admin_user_id = $1")
+            .bind(admin_user_id)
+            .execute(&mut *tx)
+            .await
+            .context("revoking all admin sessions")?
+            .rows_affected();
+        if deleted > 0 {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                "admin.sessions.revoke_all",
+                "admin_user",
+                &admin_user_id.to_string(),
+                json!({"sessions_revoked": deleted}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     pub async fn recent_admin_audit(&self, limit: i64) -> Result<Vec<AdminAuditEntry>> {

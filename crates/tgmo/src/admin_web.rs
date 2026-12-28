@@ -4,7 +4,13 @@
 //! one-time link issued by the Bot, server-side sessions, and CSRF validation;
 //! it never trusts Mini App `initData` or client-supplied admin IDs.
 
-use std::{env, net::IpAddr, sync::Arc};
+use std::{
+    collections::VecDeque,
+    env,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, anyhow};
 use axum::{
@@ -19,10 +25,12 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use teloxide::Bot;
 use tgmo_core::{
     accounts::{AccountsService, ServiceError},
     adapters::{AdapterError, SourceAdapter, whmcs::WhmcsAdapter},
     config::Config,
+    domain::SubscriptionTarget,
     http::{HttpFetcher, PageFetcher, validate_source_url_shape},
     store::{
         AdminAuditEntry, AdminSession, ChannelBindingSummary, MerchantSummary, QueueStats,
@@ -30,6 +38,8 @@ use tgmo_core::{
     },
 };
 use url::Url;
+
+use crate::verifier::TeloxideChannelVerifier;
 
 const INDEX_HTML: &str = include_str!("../admin-web/index.html");
 const LOGIN_HTML: &str = include_str!("../admin-web/login.html");
@@ -41,13 +51,50 @@ const CSRF_HEADER: &str = "x-csrf-token";
 pub const DEFAULT_ADMIN_WEB_BIND: &str = "127.0.0.1:8081";
 pub const DEFAULT_ADMIN_LOGIN_TTL_SECONDS: u64 = 300;
 pub const DEFAULT_ADMIN_SESSION_TTL_SECONDS: u64 = 43_200;
+pub const DEFAULT_ADMIN_MAX_SESSIONS: u64 = 5;
+pub const DEFAULT_ADMIN_LOGIN_RATE_LIMIT: u64 = 20;
+const ADMIN_LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
 const ADMIN_WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+struct LoginAttemptLimiter {
+    limit: usize,
+    window: Duration,
+    attempts: VecDeque<Instant>,
+}
+
+impl LoginAttemptLimiter {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            window: ADMIN_LOGIN_RATE_WINDOW,
+            attempts: VecDeque::new(),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .attempts
+            .front()
+            .is_some_and(|attempt| now.duration_since(*attempt) >= self.window)
+        {
+            self.attempts.pop_front();
+        }
+        if self.attempts.len() >= self.limit {
+            return false;
+        }
+        self.attempts.push_back(now);
+        true
+    }
+}
 
 struct AdminState {
     accounts: AccountsService,
     session_ttl_seconds: u64,
+    max_sessions: u64,
     secure_cookie: bool,
     source_fetcher: Arc<dyn PageFetcher>,
+    login_limiter: Mutex<LoginAttemptLimiter>,
+    channel_verification_available: bool,
 }
 
 #[derive(Debug)]
@@ -58,6 +105,8 @@ enum ApiError {
     BadRequest(String),
     NotFound,
     Conflict(String),
+    TooManyRequests,
+    Unavailable(String),
     Internal,
 }
 
@@ -118,6 +167,16 @@ impl IntoResponse for ApiError {
                 StatusCode::CONFLICT,
                 "conflict",
                 format!("操作冲突：{detail}"),
+            ),
+            Self::TooManyRequests => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "登录尝试过于频繁，请稍后再试".to_owned(),
+            ),
+            Self::Unavailable(detail) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                format!("服务暂不可用：{detail}"),
             ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -281,6 +340,7 @@ struct StatusResponse {
     channels: Vec<ChannelAdminDto>,
     queue: QueueAdminDto,
     audit: Vec<AuditAdminDto>,
+    channel_verification_available: bool,
 }
 
 #[derive(Serialize)]
@@ -346,13 +406,25 @@ struct SetSourceUrlRequest {
 }
 
 #[derive(Deserialize)]
-struct DeleteSourceRequest {
+struct ConfirmRequest {
     confirm: bool,
 }
 
 #[derive(Deserialize)]
 struct DeleteMerchantRequest {
     confirm_slug: String,
+}
+
+#[derive(Deserialize)]
+struct BindChannelRequest {
+    channel_chat_id: i64,
+    target_kind: String,
+    target_id: i64,
+}
+
+#[derive(Deserialize)]
+struct SetChannelEnabledRequest {
+    enabled: bool,
 }
 
 fn env_u64(name: &str, default: u64) -> anyhow::Result<u64> {
@@ -467,13 +539,43 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
             "TGMO_ADMIN_SESSION_TTL_SECONDS must be between 300 and 604800"
         ));
     }
+    let max_sessions = env_u64("TGMO_ADMIN_MAX_SESSIONS", DEFAULT_ADMIN_MAX_SESSIONS)?;
+    if !(1..=50).contains(&max_sessions) {
+        return Err(anyhow!("TGMO_ADMIN_MAX_SESSIONS must be between 1 and 50"));
+    }
+    let login_rate_limit = env_u64(
+        "TGMO_ADMIN_LOGIN_RATE_LIMIT",
+        DEFAULT_ADMIN_LOGIN_RATE_LIMIT,
+    )?;
+    if !(1..=600).contains(&login_rate_limit) {
+        return Err(anyhow!(
+            "TGMO_ADMIN_LOGIN_RATE_LIMIT must be between 1 and 600 attempts per minute"
+        ));
+    }
     let source_fetcher: Arc<dyn PageFetcher> = Arc::new(HttpFetcher::new(config.fetch.clone())?);
-    let accounts = AccountsService::new(store, &config);
+    let mut accounts = AccountsService::new(store, &config);
+    let channel_verification_available = match env::var("TELEGRAM_BOT_TOKEN") {
+        Ok(token) if !token.trim().is_empty() => {
+            accounts = accounts.with_channel_verifier(Arc::new(TeloxideChannelVerifier::from_bot(
+                Bot::new(token.trim().to_owned()),
+            )));
+            true
+        }
+        _ => false,
+    };
+    if !channel_verification_available {
+        tracing::warn!(
+            "TELEGRAM_BOT_TOKEN is not set; Admin Web channel binding and re-enable are unavailable"
+        );
+    }
     let state = Arc::new(AdminState {
         accounts,
         session_ttl_seconds,
+        max_sessions,
         secure_cookie,
         source_fetcher,
+        login_limiter: Mutex::new(LoginAttemptLimiter::new(login_rate_limit)),
+        channel_verification_available,
     });
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -502,6 +604,10 @@ fn build_router(state: Arc<AdminState>) -> Router {
         .route("/api/admin/auth/exchange", post(api_exchange))
         .route("/api/admin/me", get(api_me))
         .route("/api/admin/logout", post(api_logout))
+        .route(
+            "/api/admin/sessions/revoke-all",
+            post(api_revoke_all_sessions),
+        )
         .route("/api/admin/status", get(api_status))
         .route("/api/admin/test-source", post(api_test_source))
         .route("/api/admin/merchants", post(api_add_merchant))
@@ -521,6 +627,15 @@ fn build_router(state: Arc<AdminState>) -> Router {
         )
         .route("/api/admin/sources/{id}/url", post(api_set_source_url))
         .route("/api/admin/sources/{id}", delete(api_delete_source))
+        .route("/api/admin/channels/bind", post(api_bind_channel))
+        .route(
+            "/api/admin/channels/{chat_id}/enabled",
+            post(api_set_channel_enabled),
+        )
+        .route(
+            "/api/admin/channels/bindings/{id}",
+            delete(api_unbind_channel),
+        )
         .with_state(state)
         .layer(middleware::from_fn(security_headers))
 }
@@ -651,9 +766,22 @@ async fn api_exchange(
     State(state): State<Arc<AdminState>>,
     Json(request): Json<ExchangeRequest>,
 ) -> Result<Response, ApiError> {
+    let allowed = state
+        .login_limiter
+        .lock()
+        .map(|mut limiter| limiter.allow(Instant::now()))
+        .unwrap_or(false);
+    if !allowed {
+        return Err(ApiError::TooManyRequests);
+    }
     let Some(session) = state
         .accounts
-        .admin_exchange_web_login(&request.token, state.session_ttl_seconds, Utc::now())
+        .admin_exchange_web_login(
+            &request.token,
+            state.session_ttl_seconds,
+            state.max_sessions,
+            Utc::now(),
+        )
         .await?
     else {
         return Err(ApiError::LoginFailed);
@@ -711,6 +839,24 @@ async fn api_logout(
     Ok(response)
 }
 
+async fn api_revoke_all_sessions(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (session, _) = require_admin_csrf(&state, &headers).await?;
+    state
+        .accounts
+        .admin_revoke_all_web_sessions(session.admin_user_id, Utc::now())
+        .await?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&clear_session_cookie(state.secure_cookie))
+            .map_err(ApiError::internal)?,
+    );
+    Ok(response)
+}
+
 async fn api_status(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -753,6 +899,7 @@ async fn api_status(
         channels,
         queue,
         audit,
+        channel_verification_available: state.channel_verification_available,
     }))
 }
 
@@ -925,7 +1072,7 @@ async fn api_delete_source(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Json(request): Json<DeleteSourceRequest>,
+    Json(request): Json<ConfirmRequest>,
 ) -> Result<StatusCode, ApiError> {
     let (session, _) = require_admin_csrf(&state, &headers).await?;
     if !request.confirm {
@@ -936,6 +1083,93 @@ async fn api_delete_source(
     state
         .accounts
         .admin_delete_source(session.admin_user_id, id, Utc::now())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn parse_subscription_target(kind: &str, id: i64) -> Option<SubscriptionTarget> {
+    if id <= 0 {
+        return None;
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "merchant" => Some(SubscriptionTarget::Merchant(id)),
+        "source" | "category" => Some(SubscriptionTarget::Source(id)),
+        "offer" => Some(SubscriptionTarget::Offer(id)),
+        _ => None,
+    }
+}
+
+async fn api_bind_channel(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Json(request): Json<BindChannelRequest>,
+) -> Result<Json<IdResponse>, ApiError> {
+    let (session, _) = require_admin_csrf(&state, &headers).await?;
+    if !state.channel_verification_available {
+        return Err(ApiError::Unavailable(
+            "channel verification requires TELEGRAM_BOT_TOKEN in tgmo-admin-web".to_owned(),
+        ));
+    }
+    let target =
+        parse_subscription_target(&request.target_kind, request.target_id).ok_or_else(|| {
+            ApiError::BadRequest(
+                "target_kind must be merchant, source, or offer and target_id must be positive"
+                    .to_owned(),
+            )
+        })?;
+    let id = state
+        .accounts
+        .admin_bind_channel(
+            session.admin_user_id,
+            request.channel_chat_id,
+            target,
+            Utc::now(),
+        )
+        .await?;
+    Ok(Json(IdResponse { id }))
+}
+
+async fn api_set_channel_enabled(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(chat_id): Path<i64>,
+    Json(request): Json<SetChannelEnabledRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (session, _) = require_admin_csrf(&state, &headers).await?;
+    if request.enabled {
+        if !state.channel_verification_available {
+            return Err(ApiError::Unavailable(
+                "channel verification requires TELEGRAM_BOT_TOKEN in tgmo-admin-web".to_owned(),
+            ));
+        }
+        state
+            .accounts
+            .admin_enable_channel(session.admin_user_id, chat_id, Utc::now())
+            .await?;
+    } else {
+        state
+            .accounts
+            .admin_disable_channel(session.admin_user_id, chat_id, Utc::now())
+            .await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_unbind_channel(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(request): Json<ConfirmRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (session, _) = require_admin_csrf(&state, &headers).await?;
+    if !request.confirm {
+        return Err(ApiError::BadRequest(
+            "unbinding a channel requires explicit confirmation".to_owned(),
+        ));
+    }
+    state
+        .accounts
+        .admin_unbind_channel(session.admin_user_id, id, Utc::now())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -980,6 +1214,7 @@ mod tests {
     };
     use serde_json::json;
     use sqlx::PgPool;
+    use tgmo_core::channels::{ChannelVerificationError, ChannelVerifier, VerifiedChannel};
     use tgmo_core::http::{FetchError, FetchedPage};
     use tower::ServiceExt;
 
@@ -995,6 +1230,22 @@ mod tests {
     impl PageFetcher for FakeFetcher {
         async fn fetch(&self, _url: &Url) -> Result<FetchedPage, FetchError> {
             Ok(self.page.clone())
+        }
+    }
+
+    struct FakeChannelVerifier;
+
+    #[async_trait]
+    impl ChannelVerifier for FakeChannelVerifier {
+        async fn verify(&self, chat_id: i64) -> Result<VerifiedChannel, ChannelVerificationError> {
+            if chat_id < 0 {
+                Ok(VerifiedChannel {
+                    chat_id,
+                    title: "Channel One".to_owned(),
+                })
+            } else {
+                Err(ChannelVerificationError::NotChannel)
+            }
         }
     }
 
@@ -1029,15 +1280,33 @@ mod tests {
     }
 
     fn test_state(pool: PgPool, secure_cookie: bool) -> Arc<AdminState> {
+        test_state_with(pool, secure_cookie, None, 600, 5)
+    }
+
+    fn test_state_with(
+        pool: PgPool,
+        secure_cookie: bool,
+        channel_verifier: Option<Arc<dyn ChannelVerifier>>,
+        login_rate_limit: u64,
+        max_sessions: u64,
+    ) -> Arc<AdminState> {
         let config = test_config();
         let store = Store::new(pool);
+        let mut accounts = AccountsService::new(store, &config);
+        let channel_verification_available = channel_verifier.is_some();
+        if let Some(verifier) = channel_verifier {
+            accounts = accounts.with_channel_verifier(verifier);
+        }
         Arc::new(AdminState {
-            accounts: AccountsService::new(store, &config),
+            accounts,
             session_ttl_seconds: 3_600,
+            max_sessions,
             secure_cookie,
             source_fetcher: Arc::new(FakeFetcher {
                 page: sample_page(),
             }),
+            login_limiter: std::sync::Mutex::new(LoginAttemptLimiter::new(login_rate_limit)),
+            channel_verification_available,
         })
     }
 
@@ -1464,6 +1733,287 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(forbidden_scheme.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[sqlx::test(migrations = "../tgmo-core/migrations")]
+    async fn admin_web_binds_disables_enables_and_unbinds_channels(pool: PgPool) {
+        let state = test_state_with(
+            pool.clone(),
+            false,
+            Some(Arc::new(FakeChannelVerifier)),
+            600,
+            5,
+        );
+        let app = build_router(state.clone());
+        let (cookie, csrf, _) = start_session(&state).await;
+        let merchant_id = state
+            .accounts
+            .admin_add_whmcs(
+                TEST_ADMIN_ID,
+                "web-channel",
+                "Web Channel",
+                "https://merchant.example/store",
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+
+        let invalid_target = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/channels/bind",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "channel_chat_id": -1001,
+                    "target_kind": "not-a-target",
+                    "target_id": merchant_id
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_target.status(), StatusCode::BAD_REQUEST);
+
+        let bound = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/channels/bind",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "channel_chat_id": -1001,
+                    "target_kind": "merchant",
+                    "target_id": merchant_id
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bound.status(), StatusCode::OK);
+        let binding_id = response_json(bound).await["id"].as_i64().unwrap();
+
+        let status = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/admin/status",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        let status = response_json(status).await;
+        assert_eq!(status["channel_verification_available"], true);
+        assert_eq!(status["channels"][0]["channel_enabled"], true);
+        assert_eq!(status["channels"][0]["title"], "Channel One");
+
+        let disabled = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/channels/-1001/enabled",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"enabled": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NO_CONTENT);
+        let status = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/admin/status",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(status).await["channels"][0]["channel_enabled"],
+            false
+        );
+
+        let enabled = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/channels/-1001/enabled",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"enabled": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(enabled.status(), StatusCode::NO_CONTENT);
+
+        let unconfirmed = app
+            .clone()
+            .oneshot(request(
+                Method::DELETE,
+                &format!("/api/admin/channels/bindings/{binding_id}"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"confirm": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unconfirmed.status(), StatusCode::BAD_REQUEST);
+        let unbound = app
+            .clone()
+            .oneshot(request(
+                Method::DELETE,
+                &format!("/api/admin/channels/bindings/{binding_id}"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"confirm": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unbound.status(), StatusCode::NO_CONTENT);
+        let status = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/admin/status",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response_json(status).await["channels"], json!([]));
+
+        let no_verifier_state = test_state(pool.clone(), false);
+        let no_verifier_app = build_router(no_verifier_state.clone());
+        let (no_verifier_cookie, no_verifier_csrf, _) = start_session(&no_verifier_state).await;
+        let unavailable = no_verifier_app
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/channels/bind",
+                Some(&no_verifier_cookie),
+                Some(&no_verifier_csrf),
+                Some(json!({
+                    "channel_chat_id": -1001,
+                    "target_kind": "merchant",
+                    "target_id": merchant_id
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response_json(unavailable).await["code"], "unavailable");
+    }
+
+    #[sqlx::test(migrations = "../tgmo-core/migrations")]
+    async fn admin_web_rate_limits_login_exchange(pool: PgPool) {
+        let state = test_state_with(pool, false, None, 1, 5);
+        let app = build_router(state);
+        let first = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/auth/exchange",
+                None,
+                None,
+                Some(json!({"token": "bad-token"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        let second = app
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/auth/exchange",
+                None,
+                None,
+                Some(json!({"token": "bad-token"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response_json(second).await["code"], "too_many_requests");
+    }
+
+    #[sqlx::test(migrations = "../tgmo-core/migrations")]
+    async fn admin_web_revokes_all_sessions(pool: PgPool) {
+        let state = test_state(pool.clone(), false);
+        let app = build_router(state.clone());
+        let (cookie, csrf, _) = start_session(&state).await;
+        let second_token = state
+            .accounts
+            .admin_create_web_login(TEST_ADMIN_ID, 300, Utc::now())
+            .await
+            .unwrap();
+        let second = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/auth/exchange",
+                None,
+                None,
+                Some(json!({"token": second_token})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_cookie = second
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let revoked = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/sessions/revoke-all",
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        assert!(
+            revoked
+                .headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        for stale_cookie in [&cookie, &second_cookie] {
+            let status = app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/api/admin/status",
+                    Some(stale_cookie),
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(status.status(), StatusCode::UNAUTHORIZED);
+        }
+        let details: Value = sqlx::query_scalar(
+            "SELECT details FROM admin_audit WHERE action = 'admin.sessions.revoke_all' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(details["sessions_revoked"], 2);
     }
 
     #[test]

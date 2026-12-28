@@ -3,6 +3,7 @@
 - 状态：已接受
 - 日期：2026-12-28
 - 决策人：项目维护者
+- 后续更新：[ADR 0011](0011-admin-web-channel-operations.md) 增加频道绑定/启停与会话加固；Admin Web 可在配置了 `TELEGRAM_BOT_TOKEN` 时执行频道验证，未配置时其他管理功能仍可用。
 
 ## 背景
 
@@ -24,7 +25,7 @@
 ## 后果
 
 - 新增 `admin_login_tokens` 和 `admin_sessions` 两张表，以及新的 systemd 单元、环境变量和运维文档。
-- 增加登录、会话、CSRF、Cookie 和反向代理相关的安全测试与部署要求。Bot Token 不需要提供给 Admin Web；泄露的管理员会话仍可在数据库中撤销。
+- 增加登录、会话、CSRF、Cookie 和反向代理相关的安全测试与部署要求。首个切片不需要向 Admin Web 提供 Bot Token；后续频道验证扩展见 ADR 0011。泄露的管理员会话仍可在数据库中撤销。
 - 管理页面是独立的前端资源，和 Mini App 一样编译进二进制，不引入独立 Node 构建或外部 CDN。
 - 真实 Telegram 客户端和真实 Linux/systemd 主机仍需人工端到端验证；自动化测试使用虚构管理员 ID、一次性 token 和测试数据库。
 

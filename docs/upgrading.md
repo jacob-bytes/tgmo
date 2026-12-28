@@ -60,7 +60,7 @@ sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 - `--upgrade` 需要系统中已存在可执行的 `/usr/local/bin/tgmo`；否则安装器会退出，不会把升级误当成全新安装。
 - 不指定 `--version` 时，`--upgrade` 默认选择 GitHub 的最新普通 release；指定 `--version <tag>` 时安装该版本，预发布版本必须显式指定。
 - 安装器会读取当前 binary 的 `tgmo --version`，并与目标包的 `VERSION` 比较。目标必须**严格高于**当前版本；同版本重装和降级都会在停止服务前被拒绝。
-- 版本比较要求 `X.Y.Z` 或 `X.Y.Z-prerelease` 形式；同核心版本中，正式版高于其预发布版（例如 `0.1.4` 高于 `0.1.4-rc.1`）。
+- 版本比较要求 `X.Y.Z` 或 `X.Y.Z-prerelease` 形式；同核心版本中，正式版高于其预发布版（例如 `0.1.5` 高于 `0.1.5-rc.1`）。
 - 如果当前已经是最新版本，`--upgrade` 会报告目标版本不够新并退出；它不会静默地重新安装同版本。
 
 ### 安装器会做什么
@@ -119,7 +119,7 @@ sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 - 迁移必须能处理旧版本已有的数据和约束；必要时在迁移中回填数据。
 - 大跨度升级前仍应备份数据库，并在预生产环境验证。
 
-已发布的 `v0.1.0`、`v0.1.1` 和 `v0.1.2` 迁移文件相同，后两个版本没有新增迁移。`v0.1.3` 新增了 `offer_history` 迁移，`v0.1.4` 又新增了 Admin Web 的 `admin_login_tokens` 和 `admin_sessions` 迁移。项目目前**没有**针对多个历史正式版本组合的自动化升级测试；以上跨版本能力来自迁移机制和 append-only 约束，未来版本仍需通过实际发布流程验证。
+已发布的 `v0.1.0`、`v0.1.1` 和 `v0.1.2` 迁移文件相同，后两个版本没有新增迁移。`v0.1.3` 新增了 `offer_history` 迁移，`v0.1.4` 又新增了 Admin Web 的 `admin_login_tokens` 和 `admin_sessions` 迁移，`v0.1.5` 没有新增迁移。项目目前**没有**针对多个历史正式版本组合的自动化升级测试；以上跨版本能力来自迁移机制和 append-only 约束，未来版本仍需通过实际发布流程验证。
 
 ## 6. 降级与回滚
 

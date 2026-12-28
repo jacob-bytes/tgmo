@@ -4,7 +4,7 @@
 
 TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持续检查商家公开的商品页，识别明确确认的“缺货 → 有货”变化，通过 Telegram Bot 私信或频道通知订阅者；可选 Mini App 用户端用于浏览当前确认库存和管理订阅。
 
-> **当前状态：0.1.4 早期版本。** 本版本新增独立 Admin Web。自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验、目录检索、商品历史、Admin Web 登录/会话/CSRF 以及安装器升级回滚（108 项 Rust 测试通过，另有 1 项默认忽略的实时站点 smoke test；另有 4 项 Node/jsdom 前端测试和安装器脚本测试）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
+> **当前状态：0.1.5 早期版本。** 本版本加入 Admin Web 频道绑定/解绑/启停、会话上限与撤销全部、登录兑换限流和审计详情展示。自动化测试覆盖监控、库存状态机、投递队列、限速与重试、管理员告警、Mini App `initData` 校验、目录检索、商品历史、Admin Web 登录/会话/CSRF、频道操作以及安装器升级回滚（112 项 Rust 测试通过，另有 1 项默认忽略的实时站点 smoke test；另有 4 项 Node/jsdom 前端测试和安装器脚本测试）。真实 Telegram 客户端、真实 Bot Token、Telegram Web iframe 嵌入和真实 Linux/systemd 安装仍需人工验证；许可证尚未确定。
 
 ## Mini App 截图
 
@@ -22,7 +22,7 @@ TGMO 是一个自托管的 **IDC 库存监控与 Telegram 通知引擎**：持�
 - **可靠投递**：事件与待投递记录在同一事务中写入；使用持久化队列、全局与单 Chat 限速、429 等待与抖动、有限重试和死信聚合告警。补货通知在商品 URL 有效且不过长时附带“查看商品”URL 按钮。暂停、退订、删除资料或解绑频道会立即取消不再需要的待发送投递，发送前还会再次复核。
 - **管理员工具**：通过 Bot 管理商家、多个数据源、频道绑定和队列；可以单独启停数据源、调整检查间隔、修改 URL，并按明确确认删除商家/数据源。商家、数据源和频道列表支持按页码翻阅；用户浏览菜单也支持上一页/下一页并优先编辑原消息。支持 `/admin status`、`/admin test_source` 和 `tgmo doctor` 诊断。频道绑定前通过 Telegram 验证 Bot 是否具备发帖权限，失权时自动暂停并告警。
 - **Mini App**：每个 API 请求校验 Telegram `initData` 的签名和时效；支持商家/商品搜索、库存筛选、排序、分页、订阅搜索/筛选、取消订阅撤销以及商品库存/价格变化历史；允许从 Telegram Web 的 iframe 打开。
-- **Admin Web**：独立的浏览器管理界面，与 Mini App 分开运行；管理员通过 Bot `/admin web` 获取一次性登录链接，使用服务器会话和 CSRF 校验。支持查看状态、`test_source` 试运行、添加/启停/删除商家、管理多个数据源的间隔和 URL，并查看最近管理员审计。
+- **Admin Web**：独立的浏览器管理界面，与 Mini App 分开运行；管理员通过 Bot `/admin web` 获取一次性登录链接，使用服务器会话、会话上限、撤销全部会话和 CSRF 校验。支持查看状态、`test_source` 试运行、添加/启停/删除商家、管理多个数据源的间隔和 URL、频道绑定/解绑/启停，并查看最近管理员审计详情。频道绑定/启用需要 Admin Web 进程可选配置 Bot Token 做 Telegram 权限验证。
 - **部署与发布**：单个 `tgmo` 二进制，支持 `migrate`、`bot`、`worker`、`prune`、`web`、`admin-web`、`doctor`、`metrics` 子命令；可选启用受 Bearer Token 保护的 `/metrics`，提供 Prometheus 文本指标。GitHub Release 提供 Linux `x86_64`/`aarch64` 包、systemd 单元、`install.sh` 和 CycloneDX SBOM。
 
 ## 安装
@@ -55,7 +55,7 @@ sudo bash /tmp/tgmo-install.sh
 | `--admin-web-port <port>` | 将 Admin Web 的本地监听地址设为 `127.0.0.1:<port>`，范围 1024–65535 | 默认 `8081` |
 | `--admin-web-url <url>` | 设置 `TGMO_ADMIN_WEB_URL`，同时也是 Bot `/admin web` 生成登录链接的基地址 | 非回环主机必须是 https；不能带路径、查询或 fragment；首次交互启用时会提示输入 |
 | `--with-prune` | 额外启用并启动 `tgmo-prune.timer`，每天按保留期清理终态历史 | 默认不启用 |
-| `--version <tag>` | 安装指定发布版本，例如 `v0.1.4`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
+| `--version <tag>` | 安装指定发布版本，例如 `v0.1.5`；不带 `v` 会自动补上 | 默认使用 GitHub 最新普通 release；预发布版本必须显式指定 |
 | `-h`、`--help` | 显示安装器帮助并退出 | 不修改系统 |
 
 例如，同时启用 Mini App 和每日清理：
@@ -81,7 +81,7 @@ sudo bash /tmp/tgmo-install.sh \
 指定版本安装或重装：
 
 ```bash
-sudo bash /tmp/tgmo-install.sh --version v0.1.4
+sudo bash /tmp/tgmo-install.sh --version v0.1.5
 ```
 
 ### 关于 `--with-web`：Mini App 页面在哪里？
@@ -120,7 +120,7 @@ sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 
 升级会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。带 `--upgrade` 时，安装器要求先提供 `pg_dump`/`pg_restore`，会在停服务前自动备份数据库、旧二进制、systemd 单元和 env 到 `/var/backups/tgmo`；迁移失败会自动恢复备份和升级前的服务状态。备份文件会保留，便于人工恢复。
 
-数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本有 `v0.1.0`、`v0.1.1`、`v0.1.2`、`v0.1.3` 和 `v0.1.4`；前三个版本迁移文件相同，`v0.1.3` 新增了 `offer_history` 迁移，`v0.1.4` 新增 Admin Web 登录 token/会话迁移。尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
+数据库迁移文件随二进制内嵌，升级时 sqlx 会按顺序补齐缺失的迁移，因此设计上可以直接跨过中间版本升级；前提是已发布迁移不被改写。当前正式版本有 `v0.1.0`、`v0.1.1`、`v0.1.2`、`v0.1.3`、`v0.1.4` 和 `v0.1.5`；前三个版本迁移文件相同，`v0.1.3` 新增了 `offer_history` 迁移，`v0.1.4` 新增 Admin Web 登录 token/会话迁移，`v0.1.5` 没有新增数据库迁移。尚无多个历史版本组合的自动化升级验证。完整步骤、迁移失败处理、手工升级、断代升级前提和降级限制见 [升级指南](docs/upgrading.md)。
 
 ## Telegram Bot 与频道配置
 
@@ -279,7 +279,7 @@ npm run test:web
 - 真实 Telegram 客户端、Telegram Web、真实频道验证、真实 Linux/systemd 主机安装和 HTTPS 反向代理尚未完成自动化端到端验证。
 - 当前只有一个 WHMCS 商品列表适配器，且不解析 JavaScript 动态渲染的商品库存。
 - 界面和 Bot 文案目前以中文为主，尚未提供完整 i18n；Release 目前提供 SHA-256 校验和、SBOM 与 GitHub artifact attestation，尚未使用独立的加密签名密钥。
-- Admin Web 首版不包含频道绑定操作、用户资料/私聊内容、库存手改、多角色权限、SSO 或任意 SQL；这些能力仍通过 Bot 只读诊断或后续版本处理。
+- Admin Web 不包含用户资料/私聊内容、库存手改、多角色权限、SSO 或任意 SQL；频道绑定/启用需要 Admin Web 进程配置 `TELEGRAM_BOT_TOKEN`，未配置时仍可查看、解绑和停用频道。
 
 ## 许可证
 

@@ -193,7 +193,7 @@ M1 中已有的以下语义在 M2 保持不变：
 /admin queue
 ```
 
-`/admin queue` 现在同时显示普通投递和 `admin_alerts` 的待发送、发送中、死信数量。`/admin status` 汇总商家、数据源健康、队列和频道绑定；`/admin test_source <url>` 只试运行 WHMCS 解析，不写入数据库。`/admin merchants`、`/admin sources` 和 `/admin channels` 每页分别显示 30、20、20 条，可附加页码；超出末页会显示实际末页，并在有下一页时给出可直接发送的分页命令。`/admin web` 在配置了 `TGMO_ADMIN_WEB_URL` 时生成一次性登录链接；Admin Web 的部署与权限说明见 [operations-admin.md](operations-admin.md)。
+`/admin queue` 现在同时显示普通投递和 `admin_alerts` 的待发送、发送中、死信数量。`/admin status` 汇总商家、数据源健康、队列和频道绑定；`/admin test_source <url>` 只试运行 WHMCS 解析，不写入数据库。`/admin merchants`、`/admin sources` 和 `/admin channels` 每页分别显示 30、20、20 条，可附加页码；超出末页会显示实际末页，并在有下一页时给出可直接发送的分页命令。`/admin web` 在配置了 `TGMO_ADMIN_WEB_URL` 时生成一次性登录链接；Admin Web 的频道绑定/启用复用相同的 Telegram 验证，停用频道会取消该频道待发送投递。部署与权限说明见 [operations-admin.md](operations-admin.md)。
 
 ## 7. 测试与验证
 
@@ -206,7 +206,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 ```
 
-M2 当时 57 项测试通过，另有 1 项 ignored live smoke test。M3、Admin Web 和后续开发后当前共 108 项通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。与 M2 直接相关的覆盖：
+M2 当时 57 项测试通过，另有 1 项 ignored live smoke test。M3、Admin Web 和后续开发后当前共 112 项通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。与 M2 直接相关的覆盖：
 
 - 频道验证、管理员鉴权、重复绑定、解绑；
 - 同频道多层级绑定但每事件只发一次；

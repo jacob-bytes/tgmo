@@ -14,6 +14,8 @@
     merchants: document.getElementById('merchants'),
     sources: document.getElementById('sources'),
     channels: document.getElementById('channels'),
+    channelForm: document.getElementById('channel-form'),
+    channelNotice: document.getElementById('channel-verification-notice'),
     queue: document.getElementById('queue'),
     audit: document.getElementById('audit'),
     merchantForm: document.getElementById('merchant-form'),
@@ -174,6 +176,19 @@
       return 'bad';
     }
     return 'warn';
+  }
+
+  function targetKindLabel(kind) {
+    if (kind === 'merchant') {
+      return '商家';
+    }
+    if (kind === 'source' || kind === 'category') {
+      return '数据源/品类';
+    }
+    if (kind === 'offer') {
+      return '商品';
+    }
+    return String(kind);
   }
 
   function safeUrl(value) {
@@ -365,23 +380,111 @@
   }
 
   function renderChannels(status) {
-    const channels = status.channels || [];
-    if (!channels.length) {
+    const verificationAvailable = Boolean(status.channel_verification_available);
+    elements.channelNotice.hidden = verificationAvailable;
+    elements.channelNotice.textContent = verificationAvailable
+      ? ''
+      : '未配置 TELEGRAM_BOT_TOKEN：当前可以查看、解绑和停用频道；绑定新频道和重新启用频道需要为 Admin Web 进程配置 Bot Token。';
+    for (const control of elements.channelForm.querySelectorAll('input, select, button')) {
+      control.disabled = !verificationAvailable;
+    }
+    const groups = new Map();
+    for (const binding of status.channels || []) {
+      const existing = groups.get(binding.channel_chat_id);
+      if (existing) {
+        existing.bindings.push(binding);
+        existing.channel_enabled = binding.channel_enabled;
+        existing.permission_ok = binding.permission_ok;
+      } else {
+        groups.set(binding.channel_chat_id, {
+          channel_chat_id: binding.channel_chat_id,
+          title: binding.title,
+          channel_enabled: binding.channel_enabled,
+          permission_ok: binding.permission_ok,
+          bindings: [binding],
+        });
+      }
+    }
+    if (!groups.size) {
       replaceChildren(elements.channels, el('p', { class: 'empty', text: '还没有频道绑定。' }));
       return;
     }
     replaceChildren(
       elements.channels,
-      ...channels.map((channel) =>
-        el(
-          'div',
-          { class: 'compact-row' },
-          el('div', {}, el('strong', { text: channel.title }), el('p', {
-            text: `#${channel.binding_id} · ${channel.channel_chat_id} · ${channel.target_kind} / ${channel.target_title}`,
-          })),
-          badge(channel.channel_enabled && channel.permission_ok ? '可发帖' : '需检查', channel.channel_enabled && channel.permission_ok ? 'good' : 'bad'),
-        ),
-      ),
+      ...Array.from(groups.values()).map((group) => {
+        const toggle = button(
+          group.channel_enabled ? '停用频道' : '启用频道',
+          group.channel_enabled ? 'btn-quiet' : 'btn-secondary',
+          (_, node) =>
+            runAction(node, async () => {
+              if (
+                group.channel_enabled &&
+                !window.confirm(
+                  `停用频道「${group.title}」？该频道尚未发送的待投递通知会被取消。`,
+                )
+              ) {
+                return;
+              }
+              await api(`/api/admin/channels/${group.channel_chat_id}/enabled`, {
+                method: 'POST',
+                body: { enabled: !group.channel_enabled },
+              });
+              toast(group.channel_enabled ? '频道已停用' : '频道已启用');
+              await loadStatus();
+            }),
+        );
+        if (!group.channel_enabled && !verificationAvailable) {
+          toggle.disabled = true;
+        }
+        const bindings = group.bindings.map((binding) =>
+          el(
+            'div',
+            { class: 'channel-binding' },
+            el('span', {
+              class: 'binding-target',
+              text: `#${binding.binding_id} · ${targetKindLabel(binding.target_kind)} / ${binding.target_title}`,
+            }),
+            button('解绑', 'btn-quiet', (_, node) =>
+              runAction(node, async () => {
+                if (
+                  !window.confirm(
+                    `解除频道「${group.title}」与「${binding.target_title}」的绑定？`,
+                  )
+                ) {
+                  return;
+                }
+                await api(`/api/admin/channels/bindings/${binding.binding_id}`, {
+                  method: 'DELETE',
+                  body: { confirm: true },
+                });
+                toast('频道绑定已解除');
+                await loadStatus();
+              }),
+            ),
+          ),
+        );
+        return el(
+          'article',
+          { class: 'card channel-card' },
+          el(
+            'div',
+            { class: 'card-head' },
+            el('h3', { text: group.title }),
+            el(
+              'span',
+              { class: 'badge-row' },
+              badge(group.channel_enabled ? '启用' : '停用', group.channel_enabled ? 'good' : 'neutral'),
+              badge(group.permission_ok ? '权限正常' : '需检查', group.permission_ok ? 'good' : 'bad'),
+            ),
+          ),
+          el('p', {
+            class: 'card-meta',
+            text: `${group.channel_chat_id} · ${group.bindings.length} 条绑定`,
+          }),
+          el('div', { class: 'card-actions' }, toggle),
+          el('div', { class: 'channel-bindings' }, ...bindings),
+        );
+      }),
     );
   }
 
@@ -413,9 +516,25 @@
         el(
           'div',
           { class: 'compact-row' },
-          el('div', {}, el('strong', { text: entry.action }), el('p', {
-            text: `管理员 #${entry.admin_user_id} · ${entry.target_type} ${entry.target_id} · ${formatTime(entry.created_at)}`,
-          })),
+          el(
+            'div',
+            {},
+            el('strong', { text: entry.action }),
+            el('p', {
+              text: `管理员 #${entry.admin_user_id} · ${entry.target_type} ${entry.target_id} · ${formatTime(entry.created_at)}`,
+            }),
+            entry.details &&
+            typeof entry.details === 'object' &&
+            !Array.isArray(entry.details) &&
+            Object.keys(entry.details).length
+              ? el(
+                  'details',
+                  { class: 'audit-details' },
+                  el('summary', { text: '查看详情' }),
+                  el('pre', { text: JSON.stringify(entry.details, null, 2) }),
+                )
+              : null,
+          ),
         ),
       ),
     );
@@ -491,6 +610,19 @@
         window.location.replace('/login');
       }),
     );
+    document.getElementById('revoke-all-button').addEventListener('click', (event) =>
+      runAction(event.currentTarget, async () => {
+        if (
+          !window.confirm(
+            '退出所有浏览器会话？其他已登录的 Admin Web 页面也会立即失效。',
+          )
+        ) {
+          return;
+        }
+        await api('/api/admin/sessions/revoke-all', { method: 'POST' });
+        window.location.replace('/login');
+      }),
+    );
     document.getElementById('preview-button').addEventListener('click', (event) =>
       runAction(event.currentTarget, async () => {
         const url = elements.merchantForm.elements.url.value.trim();
@@ -537,6 +669,32 @@
         form.url.value = '';
         form.label.value = '';
         toast(`数据源 #${id.id} 已添加`);
+        await loadStatus();
+      });
+    });
+    elements.channelForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const submit = elements.channelForm.querySelector('button[type="submit"]');
+      runAction(submit, async () => {
+        const form = elements.channelForm.elements;
+        const channelId = Number(form.channel_chat_id.value.trim());
+        const targetId = Number(form.target_id.value.trim());
+        if (!Number.isSafeInteger(channelId) || channelId >= 0) {
+          throw new Error('频道 ID 必须是负数数字 ID。');
+        }
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          throw new Error('目标 ID 必须是正整数。');
+        }
+        const id = await api('/api/admin/channels/bind', {
+          method: 'POST',
+          body: {
+            channel_chat_id: channelId,
+            target_kind: form.target_kind.value,
+            target_id: targetId,
+          },
+        });
+        elements.channelForm.reset();
+        toast(`频道绑定 #${id.id} 已创建`);
         await loadStatus();
       });
     });

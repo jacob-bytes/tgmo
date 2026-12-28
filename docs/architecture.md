@@ -50,7 +50,7 @@ tgmo admin-web 可选：管理员浏览器界面，一次性登录链接、服�
 
 各角色共享领域模型和存储模块，但作为不同进程运行。不要为了“架构清晰”提前拆成网络微服务。
 
-`tgmo web` 只通过 PostgreSQL 读取目录与订阅，不参与抓取和通知发送；它不改变默认的单 Bot 轮询和单 Notifier 约束。`tgmo admin-web` 也只读写 PostgreSQL 中的管理配置和会话；只有管理员主动请求 `test_source` 时才会使用与 Worker 相同的受限 HTTP 抓取器做一次预览，不运行定时抓取或通知发送。
+`tgmo web` 只通过 PostgreSQL 读取目录与订阅，不参与抓取和通知发送；它不改变默认的单 Bot 轮询和单 Notifier 约束。`tgmo admin-web` 读写 PostgreSQL 中的管理配置和会话；只有管理员主动请求 `test_source`、绑定频道或重新启用频道时才会使用受限 HTTP 抓取器或 Telegram 频道验证，不运行定时抓取或通知发送。
 
 生产部署由 systemd 管理同一个二进制的子命令：先运行 `tgmo-migrate.service`，再运行常驻的 `tgmo-bot.service` 和 `tgmo-worker.service`；`tgmo-web.service`、`tgmo-admin-web.service` 与 `tgmo-prune.timer` 可选。部署细节见 [M1 运行说明](operations-m1.md)。
 
@@ -110,7 +110,7 @@ tgmo admin-web 可选：管理员浏览器界面，一次性登录链接、服�
 - 管理员在 Bot 私聊使用 `/admin web` 获得一次性、短时效的浏览器登录链接；Admin Web 用服务器会话和 CSRF token 管理后续请求，不依赖 Telegram WebView。
 - `admin-web` 与 `web` 分开运行、分开监听和分开 systemd 管理。默认只监听回环地址的独立端口，生产环境通过 HTTPS 反向代理暴露。
 - 管理 API 复用 `AccountsService` 管理员方法和管理员审计；每次请求重新校验数字 Telegram ID，数据库只保存登录/会话 token 的哈希。
-- 首版包含商家/数据源管理、`test_source` 试运行和管理状态查看；不包含频道绑定操作、用户资料、密钥展示或任意 SQL。
+- 当前版本包含商家/数据源管理、`test_source` 试运行、频道绑定/解绑/启停和管理状态查看；不包含用户资料、密钥展示或任意 SQL。频道绑定和重新启用需要 Admin Web 进程可选配置 `TELEGRAM_BOT_TOKEN`；未配置时这些动作被明确拒绝，但其他管理功能和频道查看/解绑/停用仍可用。
 - `test_source` 的网络请求与 Worker 使用相同的 HttpFetcher 约束；它只是管理员请求的只读预览，不改变调度、库存状态、事件或投递。
 
 ### 2.7 部署形态
@@ -155,7 +155,7 @@ tgmo admin-web 可选：管理员浏览器界面，一次性登录链接、服�
 | INV-14 | 频道只有在 Telegram 验证其为频道且 Bot 可发帖后才能写入绑定；验证失败不能留下频道或绑定；失权后必须暂停频道并取消其待发送投递。 |
 | INV-15 | 补货通知和管理员告警都只能通过持久队列和同一个有限执行器发送；告警失败不能产生递归告警，管理员操作必须审计。 |
 | INV-16 | Mini App 的每个 API 请求都必须验证 Telegram `initData` 的签名与时效；未注册用户不能读取目录或管理订阅；Web 进程不抓取、不发送通知。 |
-| INV-17 | Admin Web 使用独立的一次性 Bot 登录链接和服务器会话，每个管理请求重新校验管理员 ID，写操作要求 CSRF；它不暴露用户资料、密钥或任意 SQL，并复用 service 校验与审计。 |
+| INV-17 | Admin Web 使用独立的一次性 Bot 登录链接和服务器会话，每个管理请求重新校验管理员 ID，写操作要求 CSRF；它不暴露用户资料、密钥或任意 SQL，并复用 service 校验与审计。频道绑定/启用必须经过 Telegram 验证（可选 Bot Token），停用/解绑会取消不再有效或显式停用的频道待发送投递。 |
 
 ## 5. 失败处理
 
