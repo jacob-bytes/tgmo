@@ -185,7 +185,7 @@ jobs:
 
           ### Install
 
-          Requirements: Linux with systemd, PostgreSQL 16, and a Telegram Bot Token. Numeric Telegram admin user IDs are optional, but `/admin` commands require at least one configured ID.
+          Requirements: Linux with systemd, PostgreSQL 16, and a Telegram Bot Token. Numeric Telegram admin user IDs are optional, but `/admin` commands and Admin Web require at least one configured ID.
 
           Review the installer, then run it for this release:
 
@@ -201,7 +201,7 @@ jobs:
           sudo bash /tmp/tgmo-install.sh --upgrade --version __TAG__
           ```
 
-          Optional flags: `--with-web` (Mini App), `--web-port <port>` (Mini App loopback port, default 8080), and `--with-prune` (daily cleanup timer).
+          Optional flags: `--with-web` (Mini App), `--web-port <port>` (Mini App loopback port, default 8080), `--with-admin-web` (independent Admin Web), `--admin-web-url <url>` (Admin Web public base URL), `--admin-web-port <port>` (Admin Web loopback port, default 8081), and `--with-prune` (daily cleanup timer).
 
           The installer verifies SHA256SUMS, configures `/etc/tgmo/tgmo.env` when missing, installs the systemd units, runs database migrations, and starts the core services. See [M1 operations](https://github.com/__REPO__/blob/__TAG__/docs/operations-m1.md) for manual installation, upgrade, and troubleshooting.
 
