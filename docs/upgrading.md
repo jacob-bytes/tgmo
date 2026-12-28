@@ -8,7 +8,8 @@
 - `install.sh` 同时承担安装和升级，没有单独的 `tgmo upgrade` 子命令；`--upgrade` 要求目标版本严格高于已安装版本。
 - 升级会保留 `/etc/tgmo/tgmo.env`，以及之前已启用的 `tgmo-web.service` 和 `tgmo-prune.timer` 状态。
 - 升级会替换二进制和 systemd 单元，停止旧服务，执行数据库迁移，然后启动 Bot、Worker 及已启用的可选服务。
-- 当前只支持向前升级；不保证可以降级，也没有自动备份、自动回滚或蓝绿部署。
+- `--upgrade` 模式要求 `pg_dump`/`pg_restore`，在改动系统前自动备份数据库、旧二进制、systemd 单元和 env 到 `/var/backups/tgmo`；迁移失败时自动恢复并恢复升级前的服务状态。备份会保留，便于人工处理。
+- 当前只支持向前升级；不保证可以降级，没有通用的版本回滚、蓝绿部署或多实例零停机升级。
 - 升级期间 Bot、Worker、Web 和清理定时器会短暂停止服务；数据库迁移耗时取决于 PostgreSQL 和迁移内容。
 
 ## 2. 升级前检查
@@ -59,33 +60,36 @@ sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 - `--upgrade` 需要系统中已存在可执行的 `/usr/local/bin/tgmo`；否则安装器会退出，不会把升级误当成全新安装。
 - 不指定 `--version` 时，`--upgrade` 默认选择 GitHub 的最新普通 release；指定 `--version <tag>` 时安装该版本，预发布版本必须显式指定。
 - 安装器会读取当前 binary 的 `tgmo --version`，并与目标包的 `VERSION` 比较。目标必须**严格高于**当前版本；同版本重装和降级都会在停止服务前被拒绝。
-- 版本比较要求 `X.Y.Z` 或 `X.Y.Z-prerelease` 形式；同核心版本中，正式版高于其预发布版（例如 `0.1.2` 高于 `0.1.2-rc.1`）。
+- 版本比较要求 `X.Y.Z` 或 `X.Y.Z-prerelease` 形式；同核心版本中，正式版高于其预发布版（例如 `0.1.3` 高于 `0.1.3-rc.1`）。
 - 如果当前已经是最新版本，`--upgrade` 会报告目标版本不够新并退出；它不会静默地重新安装同版本。
 
 ### 安装器会做什么
 
-1. 在 `--upgrade` 模式下读取当前 `/usr/local/bin/tgmo --version`，确认已有安装并取得当前版本。
+1. 在 `--upgrade` 模式下读取当前 `/usr/local/bin/tgmo --version`，确认已有安装并取得当前版本；确认 `pg_dump` 和 `pg_restore` 可用。
 2. 下载目标版本 tarball，用 `SHA256SUMS` 校验；本地包模式则使用已解压的包。
 3. 在 `--upgrade` 模式下比较目标版本和当前版本，要求目标严格更高；检查发生在替换二进制和停止服务之前。
 4. 读取已有 `/etc/tgmo/tgmo.env`（不会覆盖），必要时收紧为 `root:root`、`0600`。
-5. 记录当前已启用的 Web/prune 状态。
-6. 安装新二进制和 systemd 单元，执行 `systemctl daemon-reload`。
-7. 停止 `tgmo-bot`、`tgmo-worker`、`tgmo-web`、`tgmo-prune.timer` 和 `tgmo-prune.service`。
-8. 替换 `/usr/local/bin/tgmo`。
-9. 重启 `tgmo-migrate.service`，执行内嵌数据库迁移。
-10. 迁移成功后启动 Bot、Worker 以及升级前已启用的 Web/prune。
+5. 记录当前 Bot/Worker/Web/prune 的启用和运行状态。
+6. 在 `--upgrade` 模式下创建升级备份：`database.dump`、旧二进制、旧 systemd 单元、`tgmo.env` 和当前版本号。
+7. 安装新二进制和 systemd 单元，执行 `systemctl daemon-reload`。
+8. 停止 `tgmo-bot`、`tgmo-worker`、`tgmo-web`、`tgmo-prune.timer` 和 `tgmo-prune.service`。
+9. 替换 `/usr/local/bin/tgmo`。
+10. 重启 `tgmo-migrate.service`，执行内嵌数据库迁移。
+11. 迁移成功后启动 Bot、Worker 以及升级前已启用的 Web/prune。
 
-`--with-web` 和 `--with-prune` 在升级时也可以用于额外启用对应服务；不带这些参数时，已启用的服务状态会被保留。
+`--with-web` 和 `--with-prune` 在升级时也可以用于额外启用对应服务；不带这些参数时，已启用的服务状态会被保留。`--web-port <port>` 会把 `TGMO_WEB_BIND` 设为 `127.0.0.1:<port>`（1024–65535）；升级时如果不传该参数，已有端口会被保留，显式传入时会在替换服务前检查端口占用并更新 env。修改端口后需要同步修改反向代理的目标端口。
 
 ### 迁移失败时
 
-安装器会在迁移失败时退出，并打印 `tgmo-migrate` 的最近日志。此时：
+`--upgrade` 模式下，安装器会打印 `tgmo-migrate` 的最近日志，然后自动执行回滚：
 
-- 新二进制**已经**被安装到 `/usr/local/bin/tgmo`；
-- Bot、Worker 和 Web 等服务处于停止状态；
-- 不会自动恢复旧二进制或数据库。
+1. 停止所有 TGMO 服务。
+2. 恢复备份中的旧 env、旧二进制和旧 systemd 单元，执行 `daemon-reload`。
+3. 用 `pg_restore --single-transaction --clean --if-exists` 恢复数据库。
+4. 用旧二进制重新执行迁移服务（正常情况下应无待应用迁移）。
+5. 按升级前记录的启用/运行状态恢复 Bot、Worker、Web 和 prune。
 
-正确处理方式是先修复数据库连接、权限或迁移问题，再重新执行迁移并启动服务；如果需要回到升级前的数据，应使用升级前的备份恢复。详见 [M2 升级步骤](operations-m2.md#2-升级已有-m1-数据库)。
+自动回滚只覆盖迁移失败；如果回滚本身因数据库权限、连接或备份文件损坏而失败，安装器会退出并打印备份路径，需要人工修复后重新安装旧版本和恢复备份。非 `--upgrade` 安装不会自动备份或回滚。
 
 ## 4. 手工升级
 
@@ -115,12 +119,12 @@ sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 - 迁移必须能处理旧版本已有的数据和约束；必要时在迁移中回填数据。
 - 大跨度升级前仍应备份数据库，并在预生产环境验证。
 
-当前正式发布历史有 `v0.1.0`、`v0.1.1` 和 `v0.1.2`，三个版本的迁移文件相同，`v0.1.1` 和 `v0.1.2` 没有新增迁移。因此现有发布之间直接升级没有 schema 变化。项目目前**没有**针对多个历史正式版本组合的自动化升级测试；以上跨版本能力来自迁移机制和 append-only 约束，未来版本仍需通过实际发布流程验证。
+已发布的 `v0.1.0`、`v0.1.1` 和 `v0.1.2` 迁移文件相同，后两个版本没有新增迁移。`v0.1.3` 新增了 `offer_history` 迁移，这是第一个需要在升级时执行的增量迁移。项目目前**没有**针对多个历史正式版本组合的自动化升级测试；以上跨版本能力来自迁移机制和 append-only 约束，未来版本仍需通过实际发布流程验证。
 
 ## 6. 降级与回滚
 
 - 安装器的 `--upgrade` 模式会比较版本并拒绝同版本重装和降级；不带 `--upgrade` 的 `--version` 重装路径没有这个保护。
-- 安装器没有自动回滚。即使 `--upgrade` 校验通过，也不能在已应用新迁移的数据库上直接安装旧二进制；回滚需要同时恢复数据库。
-- 数据库迁移一般不可逆。回滚程序版本不等于回滚数据库；应从升级前的备份恢复数据库。
-- 需要回滚时，先停止 Bot/Worker/Web，恢复升级前的数据库备份，再手工安装旧版本二进制和对应的 systemd 单元，重新启动服务。不要只替换二进制后直接启动。
-- 当前没有自动数据库备份、自动恢复、滚动升级或多实例零停机升级能力。
+- `--upgrade` 在迁移失败时会自动恢复数据库、旧二进制、旧 systemd 单元和旧 env；但迁移成功后的手动降级不在自动回滚范围内。
+- 数据库迁移一般不可逆。即使新版迁移成功，也不能只替换旧二进制；需要同时恢复升级前备份中的数据库。
+- 需要人工回滚时，先停止 Bot/Worker/Web，恢复 `/var/backups/tgmo` 中对应 `database.dump` 的数据库，再恢复该目录中的旧二进制、systemd 单元和 env，重新启动服务。不要只替换二进制后直接启动。
+- 自动备份位于 `/var/backups/tgmo/upgrade-*`；安装器不会自动删除旧备份，磁盘清理需由运维决定。

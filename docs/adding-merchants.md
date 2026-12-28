@@ -32,7 +32,15 @@
 | `<url>` | 必须是以 `http://` 或 `https://` 开头的公开 URL；不能包含用户名/密码；长度不能超过 2048 个字符 |
 | `<显示名称...>` | 显示名称，1–200 个字符；命令中剩余的整行文本都会作为名称，可以包含空格 |
 
-命令成功后会返回商家 ID，并创建 **一个** 初始数据源（标签为“主商品列表”）。当前没有通过 Bot 添加第二个数据源、修改数据源 URL、修改轮询间隔或彻底删除商家的命令。误添加的商家可以先停用：
+命令成功后会返回商家 ID，并创建 **一个** 初始数据源（标签为“主商品列表”）。添加前可先预览页面解析结果：
+
+```text
+/admin test_source https://shop.example.com/store
+```
+
+`/admin test_source` 会按当前 WHMCS 适配器抓取并显示识别到的前 5 个商品和警告，不创建商家、数据源或投递。
+
+误添加的商家可以先停用：
 
 ```text
 /admin disable kumo
@@ -43,6 +51,29 @@
 ```text
 /admin enable kumo
 ```
+
+## 2.1 管理已有数据源
+
+管理员可以使用以下命令管理同一商家下的多个数据源：
+
+```text
+/admin source_add <商家slug> <url> [标签...]
+/admin sources
+/admin source_enable <数据源ID>
+/admin source_disable <数据源ID>
+/admin source_interval <数据源ID> <秒数>
+/admin source_url <数据源ID> <URL>
+/admin source_remove <数据源ID> confirm
+/admin merchant_remove <商家slug> confirm
+```
+
+- `source_add` 使用与初始数据源相同的 URL 规则和 `whmcs` 解析规则；同一商家的 URL 不能重复。
+- `source_interval` 允许 1–86400 秒，修改后会把该数据源的 `jitter` 收敛到不超过新间隔。
+- `source_url` 会重置该数据源的健康为 `unknown`，让 Worker 尽快重新检查；如果数据源正在被检查（租约未过期），命令会被拒绝。
+- `source_remove` 和 `merchant_remove` 必须带字面量 `confirm`；它们会按外键级联删除关联商品、事件、投递、订阅和频道绑定，无法撤销。数据库仍认为数据源正在被检查时也会拒绝删除。
+- 数据源停用只停止后续轮询和事件生成；用户对商家的其他订阅与历史记录仍保留。
+
+所有管理操作都会写入 `admin_audit`。
 
 ## 3. 添加后验证
 
@@ -60,7 +91,9 @@
    /admin sources
    ```
 
-3. 第一次成功轮询只建立库存基线，不会生成补货通知。之后只有明确确认的“缺货 → 有货”才会生成事件。
+   管理员也可以发送 `/admin status` 查看商家、数据源、队列和频道绑定的汇总，或运行 `tgmo doctor` 检查数据库、迁移、Token、频道权限和 Web 配置。
+
+3. 第一次成功轮询只建立库存基线，不会生成补货通知。之后只有明确确认的“缺货 → 有货”才会生成事件。商品每次确认状态或价格变化都会写入历史，可在 Mini App 的商品历史页查看。
 
 4. 用户可以用 `/browse` 浏览商家、品类和商品；管理员可以用商家 ID 绑定频道：
 
@@ -114,6 +147,7 @@
 | `已存在：merchant slug already exists` | 换一个唯一的 `slug`，或直接使用已有商家 |
 | `输入有误：merchant name must be between 1 and 200 characters` | 把显示名称控制在 1–200 个字符 |
 | `输入有误：invalid source URL` 或 URL 被拒绝 | 检查协议是否为 `http://`/`https://`、是否包含用户名/密码、长度是否超过 2048 个字符、域名是否能解析到公网地址 |
+| 数据源删除被拒绝 | 数据源正在被 Worker 检查（租约未过期）时不能删除；等租约过期或 Worker 完成后再试 |
 | 添加成功，但 `/admin sources` 的健康为 `degraded`、错误为 `parse_error` | 页面可能不是支持的 WHMCS 列表结构，或页面结构已变化；需要检查选择器并补适配器测试，不能只靠重试解决 |
 | `/admin sources` 显示 `blocked` | 页面返回 403、Cloudflare 挑战或其他访问控制；TGMO 不会绕过。需要解决访问条件或停用数据源 |
 | 页面正常但没有任何通知 | 先确认用户已 `/start` 并订阅目标，再等待一次真实的确认补货；首次观测只建立基线，历史缺货不会补发 |

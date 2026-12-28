@@ -41,6 +41,89 @@ impl Store {
             .await
             .context("failed to run PostgreSQL migrations")
     }
+
+    pub async fn migration_status(&self) -> Result<MigrationStatus> {
+        let rows: Vec<(i64, bool)> =
+            sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&self.pool)
+                .await
+                .context("reading applied PostgreSQL migrations")?;
+        let applied = rows
+            .iter()
+            .filter(|(_, success)| *success)
+            .map(|(version, _)| *version)
+            .collect();
+        let failed = rows
+            .iter()
+            .filter(|(_, success)| !*success)
+            .map(|(version, _)| *version)
+            .collect();
+        let available = MIGRATOR.migrations.iter().map(|m| m.version).collect();
+        Ok(MigrationStatus {
+            applied,
+            failed,
+            available,
+        })
+    }
+
+    /// Take a session-level PostgreSQL advisory lock on a dedicated pooled
+    /// connection. Keep the returned guard alive for the lifetime of the
+    /// process, and call `InstanceLock::release` during a graceful shutdown.
+    pub async fn try_acquire_advisory_lock(&self, key: i64) -> Result<Option<InstanceLock>> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .context("acquiring PostgreSQL connection for instance lock")?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *connection)
+            .await
+            .context("acquiring PostgreSQL advisory lock")?;
+        if acquired {
+            Ok(Some(InstanceLock {
+                connection: Some(connection),
+                key,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// A held PostgreSQL session advisory lock. Dropping the guard without
+/// releasing it returns the locked connection to the pool; call `release` for
+/// a clean handoff, otherwise the operating system releases it on exit.
+pub struct InstanceLock {
+    connection: Option<sqlx::pool::PoolConnection<Postgres>>,
+    key: i64,
+}
+
+impl InstanceLock {
+    pub async fn release(mut self) -> Result<()> {
+        let Some(mut connection) = self.connection.take() else {
+            return Ok(());
+        };
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .fetch_one(&mut *connection)
+            .await
+            .context("releasing PostgreSQL advisory lock")?;
+        if !unlocked {
+            return Err(anyhow!(
+                "PostgreSQL advisory lock was not held by this session"
+            ));
+        }
+        drop(connection);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MigrationStatus {
+    pub applied: Vec<i64>,
+    pub failed: Vec<i64>,
+    pub available: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +184,7 @@ impl From<SourceJobRow> for SourceJob {
 #[derive(Debug, FromRow)]
 struct SourceStateRow {
     stock_state: String,
+    stock_quantity: Option<i32>,
     state_version: i64,
     pending_confirmation_state: Option<String>,
     pending_confirmation_count: i32,
@@ -167,6 +251,15 @@ pub struct OfferOption {
     pub stock_state: String,
     pub stock_quantity: Option<i32>,
     pub last_verified_at: Option<DateTime<Utc>>,
+    pub price_text: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct OfferHistoryItem {
+    pub observed_at: DateTime<Utc>,
+    pub stock_state: String,
+    pub stock_quantity: Option<i32>,
+    pub price_text: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +299,8 @@ pub struct SourceSummary {
     pub merchant_id: i64,
     pub merchant_name: String,
     pub label: String,
+    pub interval_seconds: i32,
+    pub jitter_seconds: i32,
     pub health: String,
     pub enabled: bool,
     pub last_attempt_at: Option<DateTime<Utc>>,
@@ -455,6 +550,22 @@ impl Store {
         let mut seen_offer_ids = Vec::with_capacity(output.offers.len());
 
         for observation in &output.offers {
+            let previous_attributes: Option<Value> = sqlx::query_scalar(
+                "SELECT attributes FROM offers WHERE merchant_id = $1 AND external_id = $2",
+            )
+            .bind(job.merchant_id)
+            .bind(&observation.external_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("reading previous offer attributes for history")?;
+            let previous_price = previous_attributes
+                .as_ref()
+                .and_then(|attributes| attributes.get("price_text"))
+                .and_then(Value::as_str);
+            let new_price = observation
+                .attributes
+                .get("price_text")
+                .and_then(Value::as_str);
             let offer_row = sqlx::query_as::<_, OfferUpsertRow>(
                 r#"
                 INSERT INTO offers (
@@ -527,6 +638,7 @@ impl Store {
                     r#"
                     SELECT
                         stock_state,
+                        stock_quantity,
                         state_version,
                         pending_confirmation_state,
                         pending_confirmation_count,
@@ -771,6 +883,39 @@ impl Store {
                             events_created += 1;
                         }
                     }
+                }
+
+                let (effective_state, effective_quantity) = match decision {
+                    DetectionDecision::Ignored => (snapshot.stock_state, state_row.stock_quantity),
+                    DetectionDecision::NoTransition { .. } => {
+                        if observation.stock_state == snapshot.stock_state {
+                            (snapshot.stock_state, observation.stock_quantity)
+                        } else {
+                            (snapshot.stock_state, state_row.stock_quantity)
+                        }
+                    }
+                    DetectionDecision::Transition { new_state, .. } => {
+                        (new_state, observation.stock_quantity)
+                    }
+                };
+                if effective_state != snapshot.stock_state || new_price != previous_price {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO offer_history (
+                            offer_id, observed_at, stock_state,
+                            stock_quantity, price_text
+                        )
+                        VALUES ($1, $2, $3, $4, $5)
+                        "#,
+                    )
+                    .bind(offer_row.id)
+                    .bind(now)
+                    .bind(effective_state.as_str())
+                    .bind(effective_quantity)
+                    .bind(new_price)
+                    .execute(&mut *tx)
+                    .await
+                    .context("recording offer history")?;
                 }
             }
         }
@@ -1250,6 +1395,38 @@ impl Store {
             .collect())
     }
 
+    pub async fn list_enabled_merchants_page(
+        &self,
+        query: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MerchantOption>> {
+        let rows = sqlx::query_as::<_, (i64, String, String)>(
+            r#"
+            SELECT id, slug, name
+            FROM merchants
+            WHERE enabled
+              AND (
+                  $1 = ''
+                  OR name ILIKE '%' || $1 || '%'
+                  OR slug ILIKE '%' || $1 || '%'
+              )
+            ORDER BY name ASC, id ASC
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(query)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .context("listing filtered merchants")?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, slug, name)| MerchantOption { id, slug, name })
+            .collect())
+    }
+
     pub async fn list_enabled_sources(&self, merchant_id: i64) -> Result<Vec<SourceOption>> {
         let rows = sqlx::query_as::<_, (i64, String)>(
             r#"
@@ -1298,7 +1475,8 @@ impl Store {
                 o.active,
                 os.stock_state,
                 os.stock_quantity,
-                os.last_verified_at
+                os.last_verified_at,
+                o.attributes->>'price_text' AS price_text
             FROM offers o
             JOIN source_offers so ON so.offer_id = o.id
             JOIN offer_state os ON os.offer_id = o.id
@@ -1310,6 +1488,127 @@ impl Store {
         .fetch_all(&self.pool)
         .await
         .context("listing offers for source")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_offers_for_source_page(
+        &self,
+        source_id: i64,
+        query: &str,
+        status: &str,
+        sort: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<OfferOption>> {
+        let order_by = match sort {
+            "name" => "o.name ASC, o.id ASC",
+            "name_desc" => "o.name DESC, o.id DESC",
+            "stock" => {
+                "CASE os.stock_state WHEN 'in_stock' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END, o.id ASC"
+            }
+            "quantity" => "os.stock_quantity DESC NULLS LAST, o.id ASC",
+            "recent" => "os.last_verified_at DESC NULLS LAST, o.id ASC",
+            _ => "o.id ASC",
+        };
+        let status_filter = match status {
+            "in_stock" => "AND os.stock_state = 'in_stock'",
+            "out_of_stock" => "AND os.stock_state = 'out_of_stock'",
+            "unknown" => "AND os.stock_state = 'unknown'",
+            _ => "",
+        };
+        let sql = format!(
+            r#"
+            SELECT
+                o.id,
+                o.external_id,
+                o.name,
+                o.canonical_url,
+                o.active,
+                os.stock_state,
+                os.stock_quantity,
+                os.last_verified_at,
+                o.attributes->>'price_text' AS price_text
+            FROM offers o
+            JOIN source_offers so ON so.offer_id = o.id
+            JOIN offer_state os ON os.offer_id = o.id
+            WHERE so.source_id = $1
+              AND so.visible
+              AND o.active
+              {status_filter}
+              AND (
+                  $2 = ''
+                  OR o.name ILIKE '%' || $2 || '%'
+                  OR o.external_id ILIKE '%' || $2 || '%'
+              )
+            ORDER BY {order_by}
+            LIMIT $3 OFFSET $4
+            "#
+        );
+        sqlx::query_as::<_, OfferOption>(&sql)
+            .bind(source_id)
+            .bind(query)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .context("listing filtered offers for source")
+    }
+
+    pub async fn offer_detail_with_history(
+        &self,
+        offer_id: i64,
+        history_limit: i64,
+    ) -> Result<Option<(OfferOption, Vec<OfferHistoryItem>)>> {
+        let offer = sqlx::query_as::<_, OfferOption>(
+            r#"
+            SELECT
+                o.id,
+                o.external_id,
+                o.name,
+                o.canonical_url,
+                o.active,
+                os.stock_state,
+                os.stock_quantity,
+                os.last_verified_at,
+                o.attributes->>'price_text' AS price_text
+            FROM offers o
+            JOIN offer_state os ON os.offer_id = o.id
+            WHERE o.id = $1
+              AND o.active
+              AND EXISTS (
+                  SELECT 1
+                  FROM source_offers so
+                  JOIN sources src ON src.id = so.source_id
+                  JOIN merchants m ON m.id = src.merchant_id
+                  WHERE so.offer_id = o.id
+                    AND so.visible
+                    AND src.enabled
+                    AND m.enabled
+              )
+            "#,
+        )
+        .bind(offer_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading visible offer detail")?;
+        let Some(offer) = offer else {
+            return Ok(None);
+        };
+        let history = sqlx::query_as::<_, OfferHistoryItem>(
+            r#"
+            SELECT observed_at, stock_state, stock_quantity, price_text
+            FROM offer_history
+            WHERE offer_id = $1
+            ORDER BY observed_at DESC, id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(offer_id)
+        .bind(history_limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("reading offer history")?;
+        Ok(Some((offer, history)))
     }
 }
 
@@ -1450,6 +1749,7 @@ impl Store {
             r#"
             SELECT
                 s.id, s.merchant_id, m.name AS merchant_name, s.label,
+                s.interval_seconds, s.jitter_seconds,
                 s.health, s.enabled, s.last_attempt_at, s.last_success_at,
                 s.consecutive_failures, s.last_error_kind
             FROM sources s
@@ -1460,6 +1760,318 @@ impl Store {
         .fetch_all(&self.pool)
         .await
         .context("listing source health")
+    }
+
+    pub async fn merchant_id_by_slug(&self, slug: &str) -> Result<Option<i64>> {
+        sqlx::query_scalar("SELECT id FROM merchants WHERE slug = $1")
+            .bind(slug)
+            .fetch_optional(&self.pool)
+            .await
+            .context("looking up merchant by slug")
+    }
+
+    pub async fn source_url_exists(&self, merchant_id: i64, url: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sources WHERE merchant_id = $1 AND url = $2)",
+        )
+        .bind(merchant_id)
+        .bind(url)
+        .fetch_one(&self.pool)
+        .await
+        .context("checking duplicate source URL")
+    }
+
+    pub async fn source_url_conflicts(&self, source_id: i64, url: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM sources other
+                JOIN sources current ON current.id = $1
+                WHERE other.merchant_id = current.merchant_id
+                  AND other.url = $2
+                  AND other.id <> current.id
+            )
+            "#,
+        )
+        .bind(source_id)
+        .bind(url)
+        .fetch_one(&self.pool)
+        .await
+        .context("checking conflicting source URL")
+    }
+
+    pub async fn source_has_active_lease(
+        &self,
+        source_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sources WHERE id = $1 AND locked_until IS NOT NULL AND locked_until > $2)",
+        )
+        .bind(source_id)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .context("checking source lease")
+    }
+
+    pub async fn merchant_has_active_source_lease(
+        &self,
+        slug: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM merchants m
+                JOIN sources s ON s.merchant_id = m.id
+                WHERE m.slug = $1
+                  AND s.locked_until IS NOT NULL
+                  AND s.locked_until > $2
+            )
+            "#,
+        )
+        .bind(slug)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .context("checking merchant source lease")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admin_add_source(
+        &self,
+        admin_user_id: i64,
+        merchant_id: i64,
+        merchant_slug: &str,
+        url: &str,
+        label: &str,
+        defaults: &SourceDefaults,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let mut tx = self.pool.begin().await?;
+        let source_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO sources (
+                merchant_id, kind, url, label, enabled, interval_seconds,
+                jitter_seconds, confirmations_required,
+                restock_cooldown_seconds, next_check_at, created_at, updated_at
+            )
+            VALUES ($1, 'listing', $2, $3, TRUE, $4, $5, $6, $7, $8, $8, $8)
+            RETURNING id
+            "#,
+        )
+        .bind(merchant_id)
+        .bind(url)
+        .bind(label)
+        .bind(defaults.interval_seconds)
+        .bind(defaults.jitter_seconds)
+        .bind(defaults.confirmations_required)
+        .bind(defaults.restock_cooldown_seconds)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .with_context(|| format!("inserting source for merchant {merchant_slug}"))?;
+        write_admin_audit(
+            &mut tx,
+            admin_user_id,
+            "source.add",
+            "source",
+            &source_id.to_string(),
+            json!({
+                "merchant_id": merchant_id,
+                "merchant_slug": merchant_slug,
+                "url": url,
+                "label": label,
+            }),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(source_id)
+    }
+
+    pub async fn admin_set_source_enabled(
+        &self,
+        admin_user_id: i64,
+        source_id: i64,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<i64> = sqlx::query_scalar(
+            "UPDATE sources SET enabled = $2, updated_at = $3 WHERE id = $1 RETURNING id",
+        )
+        .bind(source_id)
+        .bind(enabled)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("updating source enabled state")?;
+        if let Some(id) = updated {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                if enabled {
+                    "source.enable"
+                } else {
+                    "source.disable"
+                },
+                "source",
+                &id.to_string(),
+                json!({"enabled": enabled}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    pub async fn admin_set_source_interval(
+        &self,
+        admin_user_id: i64,
+        source_id: i64,
+        interval_seconds: i32,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE sources
+            SET interval_seconds = $2,
+                jitter_seconds = LEAST(jitter_seconds, $2),
+                next_check_at = $3 + make_interval(secs => $2),
+                updated_at = $3
+            WHERE id = $1
+            RETURNING id
+            "#,
+        )
+        .bind(source_id)
+        .bind(interval_seconds)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("updating source interval")?;
+        if let Some(id) = updated {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                "source.interval",
+                "source",
+                &id.to_string(),
+                json!({"interval_seconds": interval_seconds}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    pub async fn admin_set_source_url(
+        &self,
+        admin_user_id: i64,
+        source_id: i64,
+        url: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE sources
+            SET url = $2,
+                health = 'unknown',
+                last_error_kind = NULL,
+                last_error_at = NULL,
+                consecutive_failures = 0,
+                last_check_summary = NULL,
+                next_check_at = $3,
+                updated_at = $3
+            WHERE id = $1
+            RETURNING id
+            "#,
+        )
+        .bind(source_id)
+        .bind(url)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("updating source URL")?;
+        if let Some(id) = updated {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                "source.url",
+                "source",
+                &id.to_string(),
+                json!({"url": url}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    pub async fn admin_delete_source(
+        &self,
+        admin_user_id: i64,
+        source_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let deleted: Option<i64> =
+            sqlx::query_scalar("DELETE FROM sources WHERE id = $1 RETURNING id")
+                .bind(source_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("deleting source")?;
+        if let Some(id) = deleted {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                "source.remove",
+                "source",
+                &id.to_string(),
+                json!({"cascade": true}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    pub async fn admin_delete_merchant(
+        &self,
+        admin_user_id: i64,
+        slug: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let deleted: Option<i64> =
+            sqlx::query_scalar("DELETE FROM merchants WHERE slug = $1 RETURNING id")
+                .bind(slug)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("deleting merchant")?;
+        if let Some(id) = deleted {
+            write_admin_audit(
+                &mut tx,
+                admin_user_id,
+                "merchant.remove",
+                "merchant",
+                slug,
+                json!({"merchant_id": id, "cascade": true}),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     /// Insert or re-enable a channel binding after the Bot layer has verified

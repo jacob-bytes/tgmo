@@ -5,6 +5,8 @@
 > 落地说明（M2，2026-12-27）：用户私信订阅存于 `subscriptions`（`user_id` 加三类目标外键）；频道订阅存于 `channel_subscriptions`（`channel_chat_id` 加三类目标外键）；两者共同实现第 2.7 节的逻辑订阅模型。`deliveries.destination_kind` 为 `user_dm` 或 `channel`。管理员告警存于 `admin_alerts`，与订阅者投递分开但共用发送限速器；详见第 2.10 节。
 
 > 落地说明（M3，2026-12-27）：Mini App 用户端不新增表或迁移。它读取现有商家、数据源、商品和库存状态，读写现有 `subscriptions`，不建立独立的 Mini App 身份、会话或订阅副本；用户注册仍由 Bot `/start` 完成。
+>
+> 落地说明（后续开发）：新增 `offer_history` 迁移，为 Mini App 商品时间线记录权威数据源的已确认库存状态和 `price_text` 变化；它不改变事件、订阅和投递语义。
 
 ## 1. 建模原则
 
@@ -98,6 +100,24 @@
 - `stock_state = unknown` 表示尚未获得有效库存状态，不表示缺货。
 - 失败或未知观测不修改 `stock_state`、`state_changed_at` 或 `state_version`；可以更新诊断信息。
 - 库存数量的变化在同一已确认有货状态内不改变 `state_version`，也不生成补货事件。
+
+### 2.4.1 商品历史 `offer_history`
+
+商品历史是只追加的展示用变更日志，不替代 `offer_state` 或 `events`：
+
+| 字段 | 含义与约束 |
+|---|---|
+| id | 内部标识 |
+| offer_id | 关联商品；商品删除时级联删除 |
+| observed_at | UTC 观测时间 |
+| stock_state | 该次记录时的已确认库存状态（`unknown`/`in_stock`/`out_of_stock`） |
+| stock_quantity | 可选库存数量 |
+| price_text | 可选的展示价格文本，来自商品 `attributes.price_text` |
+
+- 只有权威数据源且商品仍为 active 时记录；观测到已确认状态变化，或价格文本变化时追加一行。仅数量变化不单独追加，除非同时发生状态或价格变化。
+- 历史不是事件：价格变化和状态变化的展示不生成补货事件、投递或管理员告警。
+- 首次迁移会为已有商品回填一行基线；新商品在首次确认状态或价格变化时开始记录。
+- `tgmo prune` 当前不删除 `offer_history`，长期运行时应结合数据库容量和保留策略评估。
 - `last_verified_at` 和 `last_observed_at` 分开，便于区分“仍然有货”与“已经很久无法确认”。
 - 页面/接口在价格或说明中使用空值或特殊值时，不得将缺失库存字段解释为有货或缺货。
 

@@ -1,4 +1,6 @@
 mod bot;
+mod doctor;
+mod metrics;
 mod sender;
 mod verifier;
 mod web;
@@ -34,6 +36,10 @@ enum Command {
     Prune,
     /// Run the optional Telegram Mini App web UI and JSON API.
     Web,
+    /// Check database, migrations, Telegram token, channels, web bind, and env permissions.
+    Doctor,
+    /// Print Prometheus metrics for the delivery queue, sources, and channels.
+    Metrics,
 }
 
 #[tokio::main]
@@ -60,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
             if config.admin_user_ids.is_empty() {
                 tracing::warn!("TGMO_ADMIN_IDS is empty; no administrator can use /admin");
             }
-            bot::run(accounts, &config.notifier).await?;
+            bot::run(accounts, &config.notifier, &config.fetch).await?;
         }
         Command::Worker => {
             worker::run(store, config).await?;
@@ -79,6 +85,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Web => {
             web::run(store, config).await?;
+        }
+        Command::Doctor => {
+            doctor::run(&store, &config).await?;
+        }
+        Command::Metrics => {
+            metrics::run(&store).await?;
         }
     }
     Ok(())

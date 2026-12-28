@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034
 # Exercise the pure version helpers from install.sh without running the installer.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-for function_name in installed_version validate_semver_version version_is_newer; do
+for function_name in installed_version validate_semver_version version_is_newer validate_web_port loopback_web_port; do
     definition="$(sed -n "/^function ${function_name}()/,/^}/p" "${ROOT}/install.sh")"
     if [ -z "$definition" ]; then
         echo "ERROR: function ${function_name} not found in install.sh" >&2
@@ -57,6 +58,22 @@ function assert_invalid_version() {
     fi
 }
 
+function assert_valid_web_port() {
+    if validate_web_port "$1"; then
+        pass
+    else
+        fail "expected ${1} to be a valid web port"
+    fi
+}
+
+function assert_invalid_web_port() {
+    if validate_web_port "$1"; then
+        fail "expected ${1} to be rejected as a web port"
+    else
+        pass
+    fi
+}
+
 assert_newer "0.1.0" "v0.1.1"
 assert_newer "0.1.1" "v0.2.0"
 assert_newer "0.1.1" "v1.0.0"
@@ -82,6 +99,34 @@ assert_invalid_version "0.1.2.3"
 assert_invalid_version "0.1.2-"
 assert_invalid_version "version-zero"
 
+assert_valid_web_port "1024"
+assert_valid_web_port "8080"
+assert_valid_web_port "18080"
+assert_valid_web_port "65535"
+assert_invalid_web_port "80"
+assert_invalid_web_port "1023"
+assert_invalid_web_port "65536"
+assert_invalid_web_port "0"
+assert_invalid_web_port "08080"
+assert_invalid_web_port "port"
+assert_invalid_web_port ""
+
+if [ "$(loopback_web_port "127.0.0.1:18080")" = "18080" ]; then
+    pass
+else
+    fail "loopback_web_port did not parse 127.0.0.1:18080"
+fi
+if [ "$(loopback_web_port "localhost:9000")" = "9000" ]; then
+    pass
+else
+    fail "loopback_web_port did not parse localhost:9000"
+fi
+if loopback_web_port "0.0.0.0:8080" >/dev/null 2>&1; then
+    fail "loopback_web_port accepted a non-loopback bind address"
+else
+    pass
+fi
+
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "$tmp_dir"' EXIT
 cat > "${tmp_dir}/tgmo" <<'EOF'
@@ -101,6 +146,11 @@ if grep -q -- '--upgrade' <<< "$help_output"; then
     pass
 else
     fail "install.sh --help does not document --upgrade"
+fi
+if grep -q -- '--web-port' <<< "$help_output"; then
+    pass
+else
+    fail "install.sh --help does not document --web-port"
 fi
 
 if [ "$failures" -ne 0 ]; then

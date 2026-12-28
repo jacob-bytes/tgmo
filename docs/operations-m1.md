@@ -7,7 +7,7 @@
 ## 1. M1 已实现
 
 - Rust Cargo workspace：`tgmo-core`（领域、抓取、存储、监控、投递）和 `tgmo`（CLI、teloxide Bot、Worker、真实 Telegram Sender）。
-- 单二进制子命令：`tgmo migrate`、`tgmo bot`、`tgmo worker`。
+- 单二进制子命令：`tgmo migrate`、`tgmo bot`、`tgmo worker`、`tgmo prune`、`tgmo web`、`tgmo doctor`、`tgmo metrics`。
 - PostgreSQL 初始迁移：商家、数据源、商品、商品状态、用户、订阅、补货事件、投递和后台审计。
 - `whmcs` 适配器，支持样例站点使用的 `.tt-single-product` / `.qty` 列表结构；未知页面结构是解析失败，缺库存字段是 `unknown`。
 - 共享抓取调度：到期领取、数据源租约、失败退避、成功后的间隔与抖动、每域名请求间隔、robots.txt 检查、手动重定向和 SSRF 防护。
@@ -15,7 +15,7 @@
 - Bot 私信订阅、暂停、恢复、取消、删除资料；管理员添加、启用和停用受支持的商家。
 - 持久化投递队列：全局限速、单聊间隔、`429 retry_after`、有限重试、不可达用户处理、租约恢复、发送前订阅复核。
 - 发送前过期判断；同一商品的较新补货会取代同一目的地尚未发送的旧补货。
-- 管理诊断：`/admin merchants`、`/admin sources`、`/admin queue`。
+- 管理诊断：`/admin merchants`、`/admin sources`、`/admin queue`、`/admin status`、`/admin test_source`；命令行诊断使用 `tgmo doctor`，Prometheus 文本指标使用 `tgmo metrics`。
 - systemd 部署单元（[deploy/systemd](../deploy/systemd/)）、环境变量样例和 CI 配置。
 - GitHub Release 发布工作流与 `install.sh` systemd 安装脚本。
 
@@ -28,7 +28,6 @@
 - Telegram 频道绑定、频道发布、频道失权诊断（M2）。
 - 数据源或频道异常时主动私信提醒管理员（M2；目前管理员主动查看诊断）。
 - Mini App（M3 已加入用户端，见 [operations-m3.md](operations-m3.md)）、管理后台、图片或按钮式通知模板。
-- 管理员添加第二个数据源、修改轮询间隔、单独停用数据源或彻底删除商家。当前 `/admin add_whmcs` 会创建一个初始品类数据源；移除商家目前以停用表示。
 - 浏览器抓取。当前只支持普通 HTTP/HTML 适配器。
 - 每用户命令速率限制、分布式多 Notifier 限速。
 - 许可证选择。
@@ -64,13 +63,15 @@ sudo bash /tmp/tgmo-install.sh
 
 ```bash
 sudo bash /tmp/tgmo-install.sh --with-web --with-prune
-sudo bash /tmp/tgmo-install.sh --version v0.1.2   # 替换为实际 tag
+sudo bash /tmp/tgmo-install.sh --with-web --web-port 18080
+sudo bash /tmp/tgmo-install.sh --version v0.1.3   # 替换为实际 tag
 sudo bash /tmp/tgmo-install.sh --upgrade
 sudo bash /tmp/tgmo-install.sh --upgrade --version vX.Y.Z
 ```
 
 - `--upgrade`：显式升级已有安装，默认升级到最新普通 release，也可以配合 `--version <tag>` 指定目标；目标版本必须严格高于当前已安装版本，同版本重装和降级会被拒绝，见 [升级指南](upgrading.md)。
 - `--with-web`：启用 `tgmo-web.service`。Mini App 的 HTML/JS/CSS 已嵌入同一个 `tgmo` 二进制，此参数只启用并启动服务，不会安装额外的 Web 文件；还需要 HTTPS 反向代理和 BotFather 配置，见 [operations-m3.md](operations-m3.md)。
+- `--web-port <port>`：把 `TGMO_WEB_BIND` 设置为 `127.0.0.1:<port>`，范围 1024–65535，默认 8080。首次交互安装且启用 Web 时会提示输入端口；对已有 env 文件只有显式传入该参数才会更新，并会检查该 loopback 端口是否已被占用。修改后需要同步更新反向代理。
 - `--with-prune`：启用每天运行的 `tgmo-prune.timer`。
 - `--version <tag>`：安装指定 release；默认使用 GitHub 的最新普通 release，预发布 tag 需要显式指定。
 - 升级已有安装推荐使用 `--upgrade`；它会保留 `/etc/tgmo/tgmo.env` 以及已启用的 Web/prune 状态。不带 `--upgrade` 的重复运行仍按安装/重装处理，不执行严格升级版本比较。没有终端且 env 文件不存在时，脚本在修改系统前退出。完整说明见 [升级指南](upgrading.md)。
@@ -166,11 +167,26 @@ sudo systemd-analyze verify /etc/systemd/system/tgmo-*.service \
 
 M1 只需要一个 `tgmo-bot` 和一个 `tgmo-worker`。不要在 systemd 之外再通过 Cargo 或手工命令启动同 Token 的第二个 `bot`/`worker`。
 
+当前 `bot` 和 `worker` 启动时还会分别获取 PostgreSQL session advisory lock；如果同一数据库上已有对应实例在运行，新进程会退出并报错。这个锁不能替代多实例设计，只用于防止误启动重复进程。
+
 单元按 `network-online.target`、可选的本地 `postgresql.service`、`tgmo-migrate.service` 的顺序启动；`After=postgresql.service` 在数据库不在本机时只是无效的顺序约束，不会要求安装 PostgreSQL 单元。Bot、Worker 和 Web 异常退出会自动重启。
 
 `tgmo-web.service`（Mini App）和 `tgmo-prune.timer`（定期清理）也已随单元文件安装，但上面的命令不会启用它们；使用方式分别见 [operations-m3.md](operations-m3.md) 和 [operations-m2.md](operations-m2.md#31-数据保留与定期清理)。单元启用了只读系统文件、私有临时目录等基本隔离；如某个组件需要额外可写路径，应通过 systemd drop-in 调整，而不是取消用户隔离。
 
-自动化测试和 CI 只覆盖 Rust 逻辑与安装脚本的语法/帮助入口检查，不会安装或启动这些 systemd 单元，也不会执行 release 下载安装流程；首次部署应在目标 Linux 主机上执行本节的状态、日志和可选 `systemd-analyze verify` 检查。
+### 4.6 诊断与指标
+
+安装包还会安装 `tgmo-doctor.service`（不默认启用）。在目标机手动触发完整诊断：
+
+```bash
+sudo systemctl start tgmo-doctor.service
+sudo journalctl -u tgmo-doctor.service -n 100 --no-pager
+```
+
+它会检查 PostgreSQL、迁移状态、队列、数据源、频道发帖权限、Bot Token、Web bind 和 `/etc/tgmo/tgmo.env` 权限；有失败项时服务以非零状态退出。也可以在加载相同环境变量后直接运行 `tgmo doctor`。
+
+`tgmo metrics` 输出 Prometheus 文本格式的队列/数据源/频道指标。配置了 `TGMO_METRICS_TOKEN` 时，`tgmo web` 还会提供受 Bearer Token 保护的 `GET /metrics`；未配置 Token 时该路径返回 404。
+
+自动化测试和 CI 覆盖 Rust 逻辑、Node/jsdom 前端交互和安装脚本（版本比较、端口、升级备份/回滚）检查，不会在 CI 中安装或启动这些 systemd 单元，也不会执行 release 下载安装流程；首次部署应在目标 Linux 主机上执行本节的状态、日志和可选 `systemd-analyze verify` 检查。
 
 ## 5. 用 Cargo 本地运行
 
@@ -208,10 +224,19 @@ cargo run -p tgmo -- web
 
 ```text
 /admin add_whmcs <slug> <url> <显示名称...>
+/admin source_add <slug> <url> [标签...]
+/admin source_enable <数据源ID>
+/admin source_disable <数据源ID>
+/admin source_interval <数据源ID> <秒数>
+/admin source_url <数据源ID> <URL>
+/admin source_remove <数据源ID> confirm
 /admin enable <slug>
 /admin disable <slug>
+/admin merchant_remove <slug> confirm
 /admin merchants
 /admin sources
+/admin status
+/admin test_source <url>
 /admin queue
 ```
 
@@ -273,7 +298,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 ```
 
-M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 Mini App 切片，共 89 项测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、立即退订取消、队列取代、租约恢复、Telegram `initData` 校验、Mini App API、Bot 回复限速和消息长度边界等路径。
+M1 当时的 45 项自动化测试全部通过，另有 1 项 ignored live smoke test。当前仓库包含 M1 + M2 + M3 Mini App 切片，共 100 项 Rust 测试通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。测试覆盖基线、状态转换、冷却、确认次数、缺货/有货去重、非权威来源不改状态、抓取失败不改库存、SSRF、robots.txt、429、重试、封禁、立即退订取消、队列取代、租约恢复、数据源管理、诊断、单实例锁、商品历史、Telegram `initData` 校验、Mini App 搜索/分页/历史、Bot 列表分页与回复限速、消息长度边界等路径。
 
 真实站点 smoke test（会产生一次公网请求并遵守 robots.txt）：
 
@@ -283,7 +308,7 @@ cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
 
 真实 Telegram 联调需要自己的 Token；自动化测试不记录或使用真实 Token。
 
-CI 还会执行 `bash -n install.sh` 和 `./install.sh --help`，检查安装脚本的语法和帮助入口；systemd 单元、Release 下载安装流程和真实 Telegram 联调不在 CI 中执行。
+CI 还会执行 `bash -n install.sh`、`./install.sh --help`、安装器版本/备份测试和 `npm run test:web`；systemd 单元、Release 下载安装流程和真实 Telegram 联调不在 CI 中执行。
 
 ## 10. 数据、隐私与安全
 
@@ -295,6 +320,7 @@ CI 还会执行 `bash -n install.sh` 和 `./install.sh --help`，检查安装脚
 - 商家文本在进入 HTML 通知前转义，只有 HTTP(S) 商品链接会渲染为锚点。
 - 不要把 `.env`、`/etc/tgmo/tgmo.env`、Bot Token、数据库密码、Cookie 或真实用户数据提交到仓库或日志。生产环境使用权限受限的 `/etc/tgmo/tgmo.env`，由 systemd `EnvironmentFile` 注入。
 - 备份 PostgreSQL 数据库（例如 `pg_dump`）并保护 env 文件；M1 没有内置备份命令。恢复前先停止写入进程，并验证迁移版本。
+- CI 会运行 `cargo audit`。当前 `.cargo/audit.toml` 记录了 3 条仅通过未启用的可选依赖进入 `Cargo.lock` 的告警（`libsqlite3-sys` via optional `sqlx-sqlite`、`rsa` via optional `sqlx-mysql`、`time` via optional `serde_with`）；`cargo tree` 不会在当前特性组合中选中它们。另有 `chrono` 和 `proc-macro-error2` 的未维护警告。启用新的 sqlx/teloxide 特性或升级这些依赖时，必须重新评估这些例外。
 
 ## 11. 适配器范围
 

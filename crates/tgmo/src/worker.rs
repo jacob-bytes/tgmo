@@ -16,9 +16,15 @@ use tracing::{error, info};
 
 use crate::sender::TeloxideSender;
 
+const WORKER_INSTANCE_LOCK: i64 = 0x5447_4d4f_0000_0001;
+
 /// Run the default single monitor loop and single notification sender inside
 /// one `worker` process. The database provides the persistent queue and leases.
 pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
+    let instance_lock = store
+        .try_acquire_advisory_lock(WORKER_INSTANCE_LOCK)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("another tgmo worker instance is already running"))?;
     let token = std::env::var("TELEGRAM_BOT_TOKEN")
         .map_err(|_| anyhow::anyhow!("TELEGRAM_BOT_TOKEN is required for the worker process"))?;
     if token.trim().is_empty() {
@@ -131,5 +137,6 @@ pub async fn run(store: Store, config: Config) -> anyhow::Result<()> {
             info!("shutdown requested");
         }
     }
+    instance_lock.release().await?;
     Ok(())
 }

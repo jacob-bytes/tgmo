@@ -8,22 +8,27 @@ use std::{
 use chrono::{DateTime, Utc};
 use teloxide::{
     dptree,
-    payloads::SendMessageSetters,
+    payloads::{EditMessageTextSetters, SendMessageSetters},
     prelude::*,
-    types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup},
+    types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MessageId},
 };
 use tgmo_core::{
     accounts::{AccountsService, ServiceError},
-    config::NotifierConfig,
+    adapters::{AdapterOutput, SourceAdapter, whmcs::WhmcsAdapter},
+    config::{FetchConfig, NotifierConfig},
     domain::SubscriptionTarget,
+    http::HttpFetcher,
     notify::SendRateLimiter,
     store::{OfferOption, SubscriptionItem},
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use url::Url;
 
 use crate::verifier::TeloxideChannelVerifier;
 
 type HandlerResult = Result<(), Box<dyn Error + Send + Sync>>;
+
+const BOT_INSTANCE_LOCK: i64 = 0x5447_4d4f_0000_0002;
 
 const HELP_TEXT: &str = "\
 TGMO 库存监控
@@ -47,14 +52,23 @@ TGMO 库存监控
 const ADMIN_HELP: &str = "\
 管理员命令（仅私聊、仅管理员）：
 /admin add_whmcs <slug> <url> <显示名称...>
+/admin source_add <slug> <url> [标签...]
+/admin source_enable <数据源ID>
+/admin source_disable <数据源ID>
+/admin source_interval <数据源ID> <秒数>
+/admin source_url <数据源ID> <URL>
+/admin source_remove <数据源ID> confirm
 /admin enable <slug>
 /admin disable <slug>
-/admin merchants
-/admin sources
+/admin merchant_remove <slug> confirm
+/admin merchants [页码]
+/admin sources [页码]
 /admin queue
+/admin status
+/admin test_source <url>
 /admin bind_channel <频道数字ID> <merchant|category|offer> <目标ID>
 /admin unbind <绑定ID>
-/admin channels
+/admin channels [页码]
 /admin enable_channel <频道数字ID>
 
 示例：
@@ -66,6 +80,7 @@ const ADMIN_HELP: &str = "\
 struct AppState {
     accounts: AccountsService,
     bot_username: Option<String>,
+    source_fetcher: Arc<HttpFetcher>,
     message_gate: UpdateRateGate,
     callback_gate: UpdateRateGate,
 }
@@ -140,7 +155,16 @@ impl UpdateRateGate {
     }
 }
 
-pub async fn run(accounts: AccountsService, notifier: &NotifierConfig) -> anyhow::Result<()> {
+pub async fn run(
+    accounts: AccountsService,
+    notifier: &NotifierConfig,
+    fetch_config: &FetchConfig,
+) -> anyhow::Result<()> {
+    let instance_lock = accounts
+        .store()
+        .try_acquire_advisory_lock(BOT_INSTANCE_LOCK)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("another tgmo bot instance is already running"))?;
     let token = std::env::var("TELEGRAM_BOT_TOKEN")
         .map_err(|_| anyhow::anyhow!("TELEGRAM_BOT_TOKEN is required for the bot process"))?;
     if token.trim().is_empty() {
@@ -151,12 +175,14 @@ pub async fn run(accounts: AccountsService, notifier: &NotifierConfig) -> anyhow
     let me = bot.get_me().await?;
     tracing::info!(bot_username = ?me.username, "starting Telegram Bot");
     let _ = BOT_SEND_GATE.set(BotSendGate::new(notifier));
+    let source_fetcher = Arc::new(HttpFetcher::new(fetch_config.clone())?);
     let accounts =
         accounts.with_channel_verifier(Arc::new(TeloxideChannelVerifier::new(bot.clone(), me.id)));
 
     let state = Arc::new(AppState {
         accounts,
         bot_username: me.username.clone(),
+        source_fetcher,
         message_gate: UpdateRateGate::new(Duration::from_millis(500)),
         callback_gate: UpdateRateGate::new(Duration::from_millis(250)),
     });
@@ -170,6 +196,7 @@ pub async fn run(accounts: AccountsService, notifier: &NotifierConfig) -> anyhow
         .build()
         .dispatch()
         .await;
+    instance_lock.release().await?;
     Ok(())
 }
 
@@ -268,10 +295,10 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Handler
 
     match command.as_str() {
         "browse" => {
-            show_browse_root(&bot, chat_id, &state).await?;
+            show_browse_root(&bot, chat_id, &state, 1, None).await?;
         }
         "subscriptions" => {
-            show_subscriptions(&bot, chat_id, user_id, &state).await?;
+            show_subscriptions(&bot, chat_id, user_id, &state, 1, None).await?;
         }
         "subscribe" => {
             let Some(target) = parse_target_args(args) else {
@@ -416,6 +443,194 @@ async fn handle_admin(
                 }
             }
         }
+        "source_add" => {
+            let Some(slug) = parts.next() else {
+                send_admin_usage(bot, chat_id, "source_add").await?;
+                return Ok(());
+            };
+            let Some(url) = parts.next() else {
+                send_admin_usage(bot, chat_id, "source_add").await?;
+                return Ok(());
+            };
+            let label = parts.collect::<Vec<_>>().join(" ");
+            let label = (!label.is_empty()).then_some(label.as_str());
+            match state
+                .accounts
+                .admin_add_source(actor_user_id, slug, url, label, Utc::now())
+                .await
+            {
+                Ok(source_id) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!(
+                            "已为商家 {slug} 添加数据源 #{source_id}；使用 /admin sources 查看健康状态。"
+                        ),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
+        "source_enable" | "source_disable" => {
+            let enabled = subcommand == "source_enable";
+            let Some(source_id) = parts.next().and_then(parse_positive_id) else {
+                send_admin_usage(bot, chat_id, subcommand).await?;
+                return Ok(());
+            };
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, subcommand).await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_set_source_enabled(actor_user_id, source_id, enabled, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!(
+                            "已{}数据源 #{source_id}。",
+                            if enabled { "启用" } else { "停用" }
+                        ),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
+        "source_interval" => {
+            let Some(source_id) = parts.next().and_then(parse_positive_id) else {
+                send_admin_usage(bot, chat_id, "source_interval").await?;
+                return Ok(());
+            };
+            let interval = parts
+                .next()
+                .and_then(|raw| raw.parse::<i32>().ok())
+                .filter(|value| *value > 0);
+            let Some(interval) = interval else {
+                send_admin_usage(bot, chat_id, "source_interval").await?;
+                return Ok(());
+            };
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, "source_interval").await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_set_source_interval(actor_user_id, source_id, interval, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!("已将数据源 #{source_id} 的检查间隔设置为 {interval} 秒。"),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
+        "source_url" => {
+            let Some(source_id) = parts.next().and_then(parse_positive_id) else {
+                send_admin_usage(bot, chat_id, "source_url").await?;
+                return Ok(());
+            };
+            let Some(url) = parts.next() else {
+                send_admin_usage(bot, chat_id, "source_url").await?;
+                return Ok(());
+            };
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, "source_url").await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_set_source_url(actor_user_id, source_id, url, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!("已更新数据源 #{source_id} 的 URL；健康状态已重置为 unknown。"),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
+        "source_remove" => {
+            let Some(source_id) = parts.next().and_then(parse_positive_id) else {
+                send_admin_usage(bot, chat_id, "source_remove").await?;
+                return Ok(());
+            };
+            let confirmed = parts.next() == Some("confirm") && parts.next().is_none();
+            if !confirmed {
+                send_admin_usage(bot, chat_id, "source_remove").await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_delete_source(actor_user_id, source_id, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!(
+                            "已删除数据源 #{source_id}；其关联数据已按外键级联清理，无法撤销。"
+                        ),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
+        "merchant_remove" => {
+            let Some(slug) = parts.next() else {
+                send_admin_usage(bot, chat_id, "merchant_remove").await?;
+                return Ok(());
+            };
+            let confirmed = parts.next() == Some("confirm") && parts.next().is_none();
+            if !confirmed {
+                send_admin_usage(bot, chat_id, "merchant_remove").await?;
+                return Ok(());
+            }
+            match state
+                .accounts
+                .admin_delete_merchant(actor_user_id, slug, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    send_plain(
+                        bot,
+                        chat_id,
+                        format!(
+                            "已删除商家 {slug}；其数据源、商品、事件、投递和订阅已按外键级联清理，无法撤销。"
+                        ),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
+            }
+        }
         "enable" | "disable" => {
             let enabled = subcommand == "enable";
             let Some(slug) = parts.next() else {
@@ -440,30 +655,48 @@ async fn handle_admin(
                 }
             }
         }
-        "merchants" => match state.accounts.admin_list_merchants(actor_user_id).await {
-            Ok(merchants) => {
-                send_plain(bot, chat_id, format_merchant_list(&merchants)).await?;
+        "merchants" => {
+            let Some(page) = parse_admin_page_argument(parts.next()) else {
+                send_admin_usage(bot, chat_id, "merchants").await?;
+                return Ok(());
+            };
+            match state.accounts.admin_list_merchants(actor_user_id).await {
+                Ok(merchants) => {
+                    send_plain(bot, chat_id, format_merchant_list(&merchants, page)).await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
             }
-            Err(error) => {
-                send_plain(bot, chat_id, service_error_text(error)).await?;
+        }
+        "sources" => {
+            let Some(page) = parse_admin_page_argument(parts.next()) else {
+                send_admin_usage(bot, chat_id, "sources").await?;
+                return Ok(());
+            };
+            match state.accounts.admin_source_health(actor_user_id).await {
+                Ok(sources) => {
+                    send_plain(bot, chat_id, format_source_health(&sources, page)).await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
             }
-        },
-        "sources" => match state.accounts.admin_source_health(actor_user_id).await {
-            Ok(sources) => {
-                send_plain(bot, chat_id, format_source_health(&sources)).await?;
+        }
+        "channels" => {
+            let Some(page) = parse_admin_page_argument(parts.next()) else {
+                send_admin_usage(bot, chat_id, "channels").await?;
+                return Ok(());
+            };
+            match state.accounts.admin_list_channels(actor_user_id).await {
+                Ok(bindings) => {
+                    send_plain(bot, chat_id, format_channel_bindings(&bindings, page)).await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, service_error_text(error)).await?;
+                }
             }
-            Err(error) => {
-                send_plain(bot, chat_id, service_error_text(error)).await?;
-            }
-        },
-        "channels" => match state.accounts.admin_list_channels(actor_user_id).await {
-            Ok(bindings) => {
-                send_plain(bot, chat_id, format_channel_bindings(&bindings)).await?;
-            }
-            Err(error) => {
-                send_plain(bot, chat_id, service_error_text(error)).await?;
-            }
-        },
+        }
         "bind_channel" => {
             let Some(channel_id) = parts.next().and_then(parse_channel_id) else {
                 send_admin_usage(bot, chat_id, "bind_channel").await?;
@@ -555,6 +788,35 @@ async fn handle_admin(
                 }
             }
         }
+        "status" => match format_admin_status(state, actor_user_id).await {
+            Ok(text) => send_plain(bot, chat_id, text).await?,
+            Err(error) => send_plain(bot, chat_id, service_error_text(error)).await?,
+        },
+        "test_source" => {
+            let Some(raw_url) = parts.next() else {
+                send_admin_usage(bot, chat_id, "test_source").await?;
+                return Ok(());
+            };
+            if parts.next().is_some() {
+                send_admin_usage(bot, chat_id, "test_source").await?;
+                return Ok(());
+            }
+            let url = match Url::parse(raw_url) {
+                Ok(url) => url,
+                Err(error) => {
+                    send_plain(bot, chat_id, format!("输入有误：invalid URL: {error}")).await?;
+                    return Ok(());
+                }
+            };
+            match WhmcsAdapter.load(&url, state.source_fetcher.as_ref()).await {
+                Ok(output) => {
+                    send_plain(bot, chat_id, format_test_source_result(&output)).await?;
+                }
+                Err(error) => {
+                    send_plain(bot, chat_id, format!("试运行失败：{error}")).await?;
+                }
+            }
+        }
         "queue" => match state.accounts.admin_queue_stats(actor_user_id).await {
             Ok(stats) => {
                 let oldest = stats
@@ -592,6 +854,17 @@ async fn handle_admin(
 async fn send_admin_usage(bot: &Bot, chat_id: ChatId, subcommand: &str) -> HandlerResult {
     let text = match subcommand {
         "add_whmcs" => "用法：/admin add_whmcs <slug> <url> <显示名称...>",
+        "source_add" => "用法：/admin source_add <商家slug> <url> [标签...]",
+        "source_enable" => "用法：/admin source_enable <数据源ID>",
+        "source_disable" => "用法：/admin source_disable <数据源ID>",
+        "source_interval" => "用法：/admin source_interval <数据源ID> <秒数>",
+        "source_url" => "用法：/admin source_url <数据源ID> <URL>",
+        "source_remove" => "用法：/admin source_remove <数据源ID> confirm",
+        "merchant_remove" => "用法：/admin merchant_remove <商家slug> confirm",
+        "test_source" => "用法：/admin test_source <url>",
+        "merchants" => "用法：/admin merchants [页码]",
+        "sources" => "用法：/admin sources [页码]",
+        "channels" => "用法：/admin channels [页码]",
         "enable" => "用法：/admin enable <slug>",
         "disable" => "用法：/admin disable <slug>",
         "bind_channel" => {
@@ -651,17 +924,17 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: Arc<AppState>) -
     };
 
     match action {
-        CallbackAction::BrowseRoot => {
-            show_browse_root(&bot, chat_id, &state).await?;
+        CallbackAction::BrowseRoot { page } => {
+            show_browse_root(&bot, chat_id, &state, page, Some(message.id)).await?;
         }
-        CallbackAction::ViewSubscriptions => {
-            show_subscriptions(&bot, chat_id, user_id, &state).await?;
+        CallbackAction::ViewSubscriptions { page } => {
+            show_subscriptions(&bot, chat_id, user_id, &state, page, Some(message.id)).await?;
         }
-        CallbackAction::BrowseMerchant(merchant_id) => {
-            show_merchant(&bot, chat_id, merchant_id, &state).await?;
+        CallbackAction::BrowseMerchant { merchant_id, page } => {
+            show_merchant(&bot, chat_id, merchant_id, &state, page, Some(message.id)).await?;
         }
-        CallbackAction::BrowseSource(source_id) => {
-            show_source(&bot, chat_id, source_id, &state).await?;
+        CallbackAction::BrowseSource { source_id, page } => {
+            show_source(&bot, chat_id, source_id, &state, page, Some(message.id)).await?;
         }
         CallbackAction::Subscribe(target) => {
             match state.accounts.subscribe(user_id, target, Utc::now()).await {
@@ -684,6 +957,7 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: Arc<AppState>) -
         CallbackAction::SetEnabled {
             subscription_id,
             enabled,
+            page,
         } => {
             match state
                 .accounts
@@ -691,21 +965,26 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: Arc<AppState>) -
                 .await
             {
                 Ok(()) => {
-                    show_subscriptions(&bot, chat_id, user_id, &state).await?;
+                    show_subscriptions(&bot, chat_id, user_id, &state, page, Some(message.id))
+                        .await?;
                 }
                 Err(error) => {
                     send_plain(&bot, chat_id, service_error_text(error)).await?;
                 }
             }
         }
-        CallbackAction::Unsubscribe(subscription_id) => {
+        CallbackAction::Unsubscribe {
+            subscription_id,
+            page,
+        } => {
             match state
                 .accounts
                 .delete_subscription(user_id, subscription_id, Utc::now())
                 .await
             {
                 Ok(()) => {
-                    show_subscriptions(&bot, chat_id, user_id, &state).await?;
+                    show_subscriptions(&bot, chat_id, user_id, &state, page, Some(message.id))
+                        .await?;
                 }
                 Err(error) => {
                     send_plain(&bot, chat_id, service_error_text(error)).await?;
@@ -716,29 +995,66 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: Arc<AppState>) -
     Ok(())
 }
 
-async fn show_browse_root(bot: &Bot, chat_id: ChatId, state: &AppState) -> HandlerResult {
+const BOT_MENU_PAGE_SIZE: usize = 20;
+
+fn page_navigation_row(
+    prefix: &str,
+    page: usize,
+    pages: usize,
+) -> Option<Vec<InlineKeyboardButton>> {
+    if pages <= 1 {
+        return None;
+    }
+    let mut row = Vec::new();
+    if page > 1 {
+        row.push(InlineKeyboardButton::callback(
+            "上一页",
+            format!("{prefix}:{}", page - 1),
+        ));
+    }
+    if page < pages {
+        row.push(InlineKeyboardButton::callback(
+            "下一页",
+            format!("{prefix}:{}", page + 1),
+        ));
+    }
+    (!row.is_empty()).then_some(row)
+}
+
+async fn show_browse_root(
+    bot: &Bot,
+    chat_id: ChatId,
+    state: &AppState,
+    requested_page: usize,
+    message_id: Option<MessageId>,
+) -> HandlerResult {
     let merchants = state.accounts.store().list_enabled_merchants().await?;
     if merchants.is_empty() {
         send_plain(bot, chat_id, "目前没有可用商家。").await?;
         return Ok(());
     }
 
+    let pages = merchants.len().div_ceil(BOT_MENU_PAGE_SIZE);
+    let (page, start, end) = page_bounds(merchants.len(), requested_page, BOT_MENU_PAGE_SIZE);
     let mut rows = Vec::new();
-    for merchant in merchants.iter().take(20) {
+    for merchant in &merchants[start..end] {
         rows.push(vec![InlineKeyboardButton::callback(
             clip(&merchant.name, 48),
             format!("browse:m:{}", merchant.id),
         )]);
     }
+    if let Some(row) = page_navigation_row("browse:root", page, pages) {
+        rows.push(row);
+    }
     rows.push(vec![InlineKeyboardButton::callback(
         "我的订阅",
         "browse:subs",
     )]);
-    let mut text = "选择商家查看品类和商品：".to_owned();
-    if merchants.len() > 20 {
-        text.push_str("\n（当前仅显示前 20 个商家）");
+    let mut text = format!("选择商家查看品类和商品（共 {} 个）：", merchants.len());
+    if pages > 1 {
+        text.push_str(&format!("\n第 {page}/{pages} 页"));
     }
-    send_menu(bot, chat_id, text, rows).await?;
+    send_menu(bot, chat_id, text, rows, message_id).await?;
     Ok(())
 }
 
@@ -747,15 +1063,19 @@ async fn show_merchant(
     chat_id: ChatId,
     merchant_id: i64,
     state: &AppState,
+    requested_page: usize,
+    message_id: Option<MessageId>,
 ) -> HandlerResult {
     let merchants = state.accounts.store().list_enabled_merchants().await?;
-    let Some(merchant) = merchants
-        .into_iter()
-        .find(|merchant| merchant.id == merchant_id)
+    let Some(merchant_index) = merchants
+        .iter()
+        .position(|merchant| merchant.id == merchant_id)
     else {
         send_plain(bot, chat_id, "该商家已不可用，请重新 /browse。").await?;
         return Ok(());
     };
+    let merchant = &merchants[merchant_index];
+    let root_page = merchant_index / BOT_MENU_PAGE_SIZE + 1;
     let sources = state
         .accounts
         .store()
@@ -766,22 +1086,33 @@ async fn show_merchant(
         "订阅整个商家",
         format!("sub:merchant:{merchant_id}"),
     )]];
-    for source in &sources {
+    let pages = sources.len().div_ceil(BOT_MENU_PAGE_SIZE).max(1);
+    let (page, start, end) = page_bounds(sources.len(), requested_page, BOT_MENU_PAGE_SIZE);
+    for source in &sources[start..end] {
         rows.push(vec![InlineKeyboardButton::callback(
             format!("品类 · {}", clip(&source.label, 40)),
             format!("browse:s:{}", source.id),
         )]);
     }
+    if let Some(row) = page_navigation_row(&format!("browse:m:{merchant_id}"), page, pages) {
+        rows.push(row);
+    }
     rows.push(vec![
-        InlineKeyboardButton::callback("返回商家列表", "browse:root"),
+        InlineKeyboardButton::callback("返回商家列表", format!("browse:root:{root_page}")),
         InlineKeyboardButton::callback("我的订阅", "browse:subs"),
     ]);
 
-    let text = format!(
+    let mut text = format!(
         "商家：{}\n点击品类查看商品和状态，也可以直接订阅整个商家。",
         merchant.name
     );
-    send_menu(bot, chat_id, text, rows).await?;
+    if pages > 1 {
+        text.push_str(&format!(
+            "\n第 {page}/{pages} 页，共 {} 个品类。",
+            sources.len()
+        ));
+    }
+    send_menu(bot, chat_id, text, rows, message_id).await?;
     Ok(())
 }
 
@@ -790,6 +1121,8 @@ async fn show_source(
     chat_id: ChatId,
     source_id: i64,
     state: &AppState,
+    requested_page: usize,
+    message_id: Option<MessageId>,
 ) -> HandlerResult {
     let Some(detail) = state
         .accounts
@@ -809,6 +1142,8 @@ async fn show_source(
         .into_iter()
         .filter(|offer| offer.active)
         .collect();
+    let pages = offers.len().div_ceil(BOT_MENU_PAGE_SIZE).max(1);
+    let (page, start, end) = page_bounds(offers.len(), requested_page, BOT_MENU_PAGE_SIZE);
 
     let mut text = format!(
         "{} / {}\n\n当前确认状态（数据源异常时可能已过期）：\n",
@@ -817,11 +1152,14 @@ async fn show_source(
     if offers.is_empty() {
         text.push_str("暂无已识别的商品。\n");
     } else {
-        for offer in offers.iter().take(20) {
+        for offer in &offers[start..end] {
             text.push_str(&format_offer_line(offer));
         }
-        if offers.len() > 20 {
-            text.push_str("（当前仅显示前 20 个商品）\n");
+        if pages > 1 {
+            text.push_str(&format!(
+                "第 {page}/{pages} 页，共 {} 个商品。\n",
+                offers.len()
+            ));
         }
     }
 
@@ -829,7 +1167,7 @@ async fn show_source(
         "订阅该品类",
         format!("sub:source:{source_id}"),
     )]];
-    for offer in offers.iter().take(20) {
+    for offer in &offers[start..end] {
         rows.push(vec![InlineKeyboardButton::callback(
             format!(
                 "订阅 · {} [{}]",
@@ -839,11 +1177,14 @@ async fn show_source(
             format!("sub:offer:{}", offer.id),
         )]);
     }
+    if let Some(row) = page_navigation_row(&format!("browse:s:{source_id}"), page, pages) {
+        rows.push(row);
+    }
     rows.push(vec![
         InlineKeyboardButton::callback("返回商家", format!("browse:m:{}", detail.merchant_id)),
         InlineKeyboardButton::callback("我的订阅", "browse:subs"),
     ]);
-    send_menu(bot, chat_id, text, rows).await?;
+    send_menu(bot, chat_id, text, rows, message_id).await?;
     Ok(())
 }
 
@@ -852,6 +1193,8 @@ async fn show_subscriptions(
     chat_id: ChatId,
     user_id: i64,
     state: &AppState,
+    requested_page: usize,
+    message_id: Option<MessageId>,
 ) -> HandlerResult {
     let subscriptions = state.accounts.list_subscriptions(user_id).await?;
     if subscriptions.is_empty() {
@@ -863,14 +1206,24 @@ async fn show_subscriptions(
                 "浏览商家",
                 "browse:root",
             )]],
+            message_id,
         )
         .await?;
         return Ok(());
     }
 
-    let mut text = String::from("你的订阅：\n");
+    let pages = subscriptions.len().div_ceil(BOT_MENU_PAGE_SIZE).max(1);
+    let (page, start, end) = page_bounds(subscriptions.len(), requested_page, BOT_MENU_PAGE_SIZE);
+    let mut text = if pages > 1 {
+        format!(
+            "你的订阅（第 {page}/{pages} 页，共 {} 条）：\n",
+            subscriptions.len()
+        )
+    } else {
+        String::from("你的订阅：\n")
+    };
     let mut rows = Vec::new();
-    for subscription in subscriptions.iter().take(20) {
+    for subscription in &subscriptions[start..end] {
         text.push_str(&format_subscription_line(subscription));
         rows.push(vec![
             InlineKeyboardButton::callback(
@@ -880,26 +1233,27 @@ async fn show_subscriptions(
                     "恢复"
                 },
                 format!(
-                    "{}:{}",
+                    "{}:{}:{}",
                     if subscription.enabled {
                         "pause"
                     } else {
                         "resume"
                     },
-                    subscription.id
+                    subscription.id,
+                    page
                 ),
             ),
-            InlineKeyboardButton::callback("取消", format!("unsub:{}", subscription.id)),
+            InlineKeyboardButton::callback("取消", format!("unsub:{}:{}", subscription.id, page)),
         ]);
     }
-    if subscriptions.len() > 20 {
-        text.push_str("（当前仅显示前 20 条订阅）\n");
+    if let Some(row) = page_navigation_row("browse:subs", page, pages) {
+        rows.push(row);
     }
     rows.push(vec![InlineKeyboardButton::callback(
         "浏览商家",
         "browse:root",
     )]);
-    send_menu(bot, chat_id, text, rows).await?;
+    send_menu(bot, chat_id, text, rows, message_id).await?;
     Ok(())
 }
 
@@ -908,18 +1262,37 @@ async fn send_menu(
     chat_id: ChatId,
     text: impl Into<String>,
     rows: Vec<Vec<InlineKeyboardButton>>,
+    message_id: Option<MessageId>,
 ) -> Result<(), teloxide::RequestError> {
     let text = clip(&text.into(), 3_900);
+    let markup = InlineKeyboardMarkup::new(rows);
     let _permit = match BOT_SEND_GATE.get() {
         Some(gate) => Some(gate.enter(chat_id.0).await),
         None => None,
     };
-    match bot
-        .send_message(chat_id, text)
-        .reply_markup(InlineKeyboardMarkup::new(rows))
-        .await
-    {
-        Ok(_message) => Ok(()),
+    let result = match message_id {
+        Some(message_id) => match bot
+            .edit_message_text(chat_id, message_id, text.clone())
+            .reply_markup(markup.clone())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)) => Ok(()),
+            Err(error @ teloxide::RequestError::RetryAfter(_)) => Err(error),
+            Err(_) => bot
+                .send_message(chat_id, text)
+                .reply_markup(markup)
+                .await
+                .map(|_| ()),
+        },
+        None => bot
+            .send_message(chat_id, text)
+            .reply_markup(markup)
+            .await
+            .map(|_| ()),
+    };
+    match result {
+        Ok(()) => Ok(()),
         Err(teloxide::RequestError::RetryAfter(seconds)) => {
             if let Some(gate) = BOT_SEND_GATE.get() {
                 gate.penalize(chat_id.0, seconds.duration()).await;
@@ -1011,12 +1384,39 @@ fn target_label(target: SubscriptionTarget) -> String {
     }
 }
 
-fn format_merchant_list(merchants: &[tgmo_core::store::MerchantSummary]) -> String {
+const ADMIN_MERCHANT_PAGE_SIZE: usize = 30;
+const ADMIN_SOURCE_PAGE_SIZE: usize = 20;
+const ADMIN_CHANNEL_PAGE_SIZE: usize = 20;
+
+fn parse_admin_page_argument(argument: Option<&str>) -> Option<usize> {
+    match argument {
+        None => Some(1),
+        Some(value) => value.parse::<usize>().ok().filter(|page| *page > 0),
+    }
+}
+
+fn page_bounds(total: usize, requested_page: usize, page_size: usize) -> (usize, usize, usize) {
+    let pages = total.div_ceil(page_size).max(1);
+    let page = requested_page.clamp(1, pages);
+    let start = (page - 1) * page_size;
+    let end = (start + page_size).min(total);
+    (page, start, end)
+}
+
+fn format_merchant_list(
+    merchants: &[tgmo_core::store::MerchantSummary],
+    requested_page: usize,
+) -> String {
     if merchants.is_empty() {
         return "还没有商家。使用 /admin add_whmcs 添加。".to_owned();
     }
-    let mut text = String::from("商家（UTC）：\n");
-    for merchant in merchants.iter().take(30) {
+    let pages = merchants.len().div_ceil(ADMIN_MERCHANT_PAGE_SIZE);
+    let (page, start, end) = page_bounds(merchants.len(), requested_page, ADMIN_MERCHANT_PAGE_SIZE);
+    let mut text = format!(
+        "商家（UTC）· 第 {page}/{pages} 页 · 共 {} 个：\n",
+        merchants.len()
+    );
+    for merchant in &merchants[start..end] {
         text.push_str(&format!(
             "#{} {} | {} | {} | 数据源 {} | {}\n",
             merchant.id,
@@ -1027,25 +1427,37 @@ fn format_merchant_list(merchants: &[tgmo_core::store::MerchantSummary]) -> Stri
             if merchant.enabled { "启用" } else { "停用" }
         ));
     }
-    if merchants.len() > 30 {
-        text.push_str("（仅显示前 30 个商家）\n");
+    if page > 1 {
+        text.push_str(&format!("上一页：/admin merchants {}\n", page - 1));
+    }
+    if page < pages {
+        text.push_str(&format!("下一页：/admin merchants {}\n", page + 1));
     }
     text
 }
 
-fn format_source_health(sources: &[tgmo_core::store::SourceSummary]) -> String {
+fn format_source_health(
+    sources: &[tgmo_core::store::SourceSummary],
+    requested_page: usize,
+) -> String {
     if sources.is_empty() {
         return "还没有数据源。".to_owned();
     }
-    let mut text = String::from("数据源健康（UTC）：\n");
-    for source in sources.iter().take(20) {
+    let pages = sources.len().div_ceil(ADMIN_SOURCE_PAGE_SIZE);
+    let (page, start, end) = page_bounds(sources.len(), requested_page, ADMIN_SOURCE_PAGE_SIZE);
+    let mut text = format!(
+        "数据源健康（UTC）· 第 {page}/{pages} 页 · 共 {} 个：\n",
+        sources.len()
+    );
+    for source in &sources[start..end] {
         text.push_str(&format!(
-            "#{} {}/{} | {} | {} | failures {} | 最近成功 {} | 错误 {}\n",
+            "#{} {}/{} | {} | {} | 间隔 {}s | failures {} | 最近成功 {} | 错误 {}\n",
             source.id,
             clip(&source.merchant_name, 40),
             clip(&source.label, 40),
             source.health,
             if source.enabled { "启用" } else { "停用" },
+            source.interval_seconds,
             source.consecutive_failures,
             source
                 .last_success_at
@@ -1054,18 +1466,114 @@ fn format_source_health(sources: &[tgmo_core::store::SourceSummary]) -> String {
             source.last_error_kind.as_deref().unwrap_or("无")
         ));
     }
-    if sources.len() > 20 {
-        text.push_str("（仅显示前 20 个数据源）\n");
+    if page > 1 {
+        text.push_str(&format!("上一页：/admin sources {}\n", page - 1));
+    }
+    if page < pages {
+        text.push_str(&format!("下一页：/admin sources {}\n", page + 1));
     }
     text
 }
 
-fn format_channel_bindings(bindings: &[tgmo_core::store::ChannelBindingSummary]) -> String {
+async fn format_admin_status(state: &AppState, actor_user_id: i64) -> Result<String, ServiceError> {
+    let merchants = state.accounts.admin_list_merchants(actor_user_id).await?;
+    let sources = state.accounts.admin_source_health(actor_user_id).await?;
+    let channels = state.accounts.admin_list_channels(actor_user_id).await?;
+    let queue = state.accounts.admin_queue_stats(actor_user_id).await?;
+    let merchants_enabled = merchants.iter().filter(|merchant| merchant.enabled).count();
+    let sources_enabled = sources.iter().filter(|source| source.enabled).count();
+    let mut healthy = 0;
+    let mut degraded = 0;
+    let mut blocked = 0;
+    let mut unknown = 0;
+    for source in &sources {
+        match source.health.as_str() {
+            "healthy" => healthy += 1,
+            "degraded" => degraded += 1,
+            "blocked" => blocked += 1,
+            _ => unknown += 1,
+        }
+    }
+    let oldest = queue
+        .oldest_pending_at
+        .map(format_time)
+        .unwrap_or_else(|| "无".to_owned());
+    Ok(format!(
+        "TGMO 状态（版本 {}）\n商家：{}（启用 {}，停用 {}）\n数据源：{}（启用 {}）\n健康：healthy {} / degraded {} / blocked {} / unknown {}\n频道绑定：{}\n投递：待发送 {} / 发送中 {} / 死信 {} / 已取消 {}\n管理员告警：待发送 {} / 发送中 {} / 死信 {}\n最早待发送：{}",
+        env!("CARGO_PKG_VERSION"),
+        merchants.len(),
+        merchants_enabled,
+        merchants.len() - merchants_enabled,
+        sources.len(),
+        sources_enabled,
+        healthy,
+        degraded,
+        blocked,
+        unknown,
+        channels.len(),
+        queue.pending,
+        queue.sending,
+        queue.dead,
+        queue.canceled,
+        queue.admin_alerts_pending,
+        queue.admin_alerts_sending,
+        queue.admin_alerts_dead,
+        oldest,
+    ))
+}
+
+fn format_test_source_result(output: &AdapterOutput) -> String {
+    let mut text = format!("数据源试运行结果\n识别商品：{} 个\n", output.offers.len());
+    for offer in output.offers.iter().take(5) {
+        let quantity = offer
+            .stock_quantity
+            .map(|quantity| format!("，数量 {quantity}"))
+            .unwrap_or_default();
+        let price = offer
+            .attributes
+            .get("price_text")
+            .and_then(|value| value.as_str())
+            .map(|price| format!("，价格 {}", clip(price, 40)))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "#{} {} — {}{}{}\n",
+            clip(&offer.external_id, 40),
+            clip(&offer.name, 60),
+            stock_label(offer.stock_state.as_str()),
+            quantity,
+            price,
+        ));
+    }
+    if output.offers.len() > 5 {
+        text.push_str("（仅显示前 5 个商品）\n");
+    }
+    if !output.warnings.is_empty() {
+        text.push_str(&format!("警告：{} 条\n", output.warnings.len()));
+        for warning in output.warnings.iter().take(3) {
+            text.push_str(&format!("- {}\n", clip(warning, 200)));
+        }
+        if output.warnings.len() > 3 {
+            text.push_str("（仅显示前 3 条警告）\n");
+        }
+    }
+    text.push_str("未创建商家、数据源或投递。");
+    text
+}
+
+fn format_channel_bindings(
+    bindings: &[tgmo_core::store::ChannelBindingSummary],
+    requested_page: usize,
+) -> String {
     if bindings.is_empty() {
         return "还没有频道绑定。先手动创建频道、把 Bot 设为有发帖权限的管理员，再用 /admin bind_channel 绑定。".to_owned();
     }
-    let mut text = String::from("频道绑定：\n");
-    for binding in bindings.iter().take(20) {
+    let pages = bindings.len().div_ceil(ADMIN_CHANNEL_PAGE_SIZE);
+    let (page, start, end) = page_bounds(bindings.len(), requested_page, ADMIN_CHANNEL_PAGE_SIZE);
+    let mut text = format!(
+        "频道绑定 · 第 {page}/{pages} 页 · 共 {} 条：\n",
+        bindings.len()
+    );
+    for binding in &bindings[start..end] {
         text.push_str(&format!(
             "#{} 频道 {}({}) | {} | {} → {}\n",
             binding.binding_id,
@@ -1080,8 +1588,11 @@ fn format_channel_bindings(bindings: &[tgmo_core::store::ChannelBindingSummary])
             clip(&binding.target_title, 60)
         ));
     }
-    if bindings.len() > 20 {
-        text.push_str("（仅显示前 20 条频道绑定）\n");
+    if page > 1 {
+        text.push_str(&format!("上一页：/admin channels {}\n", page - 1));
+    }
+    if page < pages {
+        text.push_str(&format!("下一页：/admin channels {}\n", page + 1));
     }
     text.push_str("使用 /admin unbind <绑定ID> 解除单个绑定。");
     text
@@ -1171,22 +1682,59 @@ fn target_from_kind(kind: &str, id: i64) -> Option<SubscriptionTarget> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallbackAction {
-    BrowseRoot,
-    ViewSubscriptions,
-    BrowseMerchant(i64),
-    BrowseSource(i64),
+    BrowseRoot {
+        page: usize,
+    },
+    ViewSubscriptions {
+        page: usize,
+    },
+    BrowseMerchant {
+        merchant_id: i64,
+        page: usize,
+    },
+    BrowseSource {
+        source_id: i64,
+        page: usize,
+    },
     Subscribe(SubscriptionTarget),
-    SetEnabled { subscription_id: i64, enabled: bool },
-    Unsubscribe(i64),
+    SetEnabled {
+        subscription_id: i64,
+        enabled: bool,
+        page: usize,
+    },
+    Unsubscribe {
+        subscription_id: i64,
+        page: usize,
+    },
 }
 
 fn parse_callback_action(data: &str) -> Option<CallbackAction> {
     let parts = data.split(':').collect::<Vec<_>>();
     match parts.as_slice() {
-        ["browse", "root"] => Some(CallbackAction::BrowseRoot),
-        ["browse", "subs"] => Some(CallbackAction::ViewSubscriptions),
-        ["browse", "m", id] => Some(CallbackAction::BrowseMerchant(parse_positive_id(id)?)),
-        ["browse", "s", id] => Some(CallbackAction::BrowseSource(parse_positive_id(id)?)),
+        ["browse", "root"] => Some(CallbackAction::BrowseRoot { page: 1 }),
+        ["browse", "root", page] => Some(CallbackAction::BrowseRoot {
+            page: parse_callback_page(page)?,
+        }),
+        ["browse", "subs"] => Some(CallbackAction::ViewSubscriptions { page: 1 }),
+        ["browse", "subs", page] => Some(CallbackAction::ViewSubscriptions {
+            page: parse_callback_page(page)?,
+        }),
+        ["browse", "m", id] => Some(CallbackAction::BrowseMerchant {
+            merchant_id: parse_positive_id(id)?,
+            page: 1,
+        }),
+        ["browse", "m", id, page] => Some(CallbackAction::BrowseMerchant {
+            merchant_id: parse_positive_id(id)?,
+            page: parse_callback_page(page)?,
+        }),
+        ["browse", "s", id] => Some(CallbackAction::BrowseSource {
+            source_id: parse_positive_id(id)?,
+            page: 1,
+        }),
+        ["browse", "s", id, page] => Some(CallbackAction::BrowseSource {
+            source_id: parse_positive_id(id)?,
+            page: parse_callback_page(page)?,
+        }),
         ["sub", kind, id] => Some(CallbackAction::Subscribe(target_from_kind(
             kind,
             parse_positive_id(id)?,
@@ -1194,18 +1742,46 @@ fn parse_callback_action(data: &str) -> Option<CallbackAction> {
         ["pause", id] => Some(CallbackAction::SetEnabled {
             subscription_id: parse_positive_id(id)?,
             enabled: false,
+            page: 1,
+        }),
+        ["pause", id, page] => Some(CallbackAction::SetEnabled {
+            subscription_id: parse_positive_id(id)?,
+            enabled: false,
+            page: parse_callback_page(page)?,
         }),
         ["resume", id] => Some(CallbackAction::SetEnabled {
             subscription_id: parse_positive_id(id)?,
             enabled: true,
+            page: 1,
         }),
-        ["unsub", id] => Some(CallbackAction::Unsubscribe(parse_positive_id(id)?)),
+        ["resume", id, page] => Some(CallbackAction::SetEnabled {
+            subscription_id: parse_positive_id(id)?,
+            enabled: true,
+            page: parse_callback_page(page)?,
+        }),
+        ["unsub", id] => Some(CallbackAction::Unsubscribe {
+            subscription_id: parse_positive_id(id)?,
+            page: 1,
+        }),
+        ["unsub", id, page] => Some(CallbackAction::Unsubscribe {
+            subscription_id: parse_positive_id(id)?,
+            page: parse_callback_page(page)?,
+        }),
         _ => None,
     }
 }
 
+fn parse_callback_page(raw: &str) -> Option<usize> {
+    raw.parse::<usize>()
+        .ok()
+        .filter(|page| (1..=100_000).contains(page))
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use tgmo_core::{adapters::ParsedOffer, domain::StockState};
+
     use super::*;
 
     #[test]
@@ -1264,11 +1840,14 @@ mod tests {
     fn callback_data_is_strictly_parsed() {
         assert_eq!(
             parse_callback_action("browse:root"),
-            Some(CallbackAction::BrowseRoot)
+            Some(CallbackAction::BrowseRoot { page: 1 })
         );
         assert_eq!(
             parse_callback_action("browse:m:42"),
-            Some(CallbackAction::BrowseMerchant(42))
+            Some(CallbackAction::BrowseMerchant {
+                merchant_id: 42,
+                page: 1
+            })
         );
         assert_eq!(
             parse_callback_action("sub:offer:7"),
@@ -1278,18 +1857,59 @@ mod tests {
             parse_callback_action("pause:3"),
             Some(CallbackAction::SetEnabled {
                 subscription_id: 3,
-                enabled: false
+                enabled: false,
+                page: 1
             })
         );
         assert_eq!(
             parse_callback_action("resume:3"),
             Some(CallbackAction::SetEnabled {
                 subscription_id: 3,
-                enabled: true
+                enabled: true,
+                page: 1
+            })
+        );
+        assert_eq!(
+            parse_callback_action("browse:root:3"),
+            Some(CallbackAction::BrowseRoot { page: 3 })
+        );
+        assert_eq!(
+            parse_callback_action("browse:subs:2"),
+            Some(CallbackAction::ViewSubscriptions { page: 2 })
+        );
+        assert_eq!(
+            parse_callback_action("browse:m:42:2"),
+            Some(CallbackAction::BrowseMerchant {
+                merchant_id: 42,
+                page: 2
+            })
+        );
+        assert_eq!(
+            parse_callback_action("browse:s:9:2"),
+            Some(CallbackAction::BrowseSource {
+                source_id: 9,
+                page: 2
+            })
+        );
+        assert_eq!(
+            parse_callback_action("pause:3:2"),
+            Some(CallbackAction::SetEnabled {
+                subscription_id: 3,
+                enabled: false,
+                page: 2
+            })
+        );
+        assert_eq!(
+            parse_callback_action("unsub:3:2"),
+            Some(CallbackAction::Unsubscribe {
+                subscription_id: 3,
+                page: 2
             })
         );
         assert_eq!(parse_callback_action("sub:merchant:-1"), None);
         assert_eq!(parse_callback_action("admin:nuke"), None);
+        assert_eq!(parse_callback_action("browse:root:0"), None);
+        assert_eq!(parse_callback_action("browse:root:first"), None);
     }
 
     #[test]
@@ -1322,5 +1942,107 @@ mod tests {
             "second reply to the same chat was not paced"
         );
         drop(second);
+    }
+
+    #[test]
+    fn test_source_result_formats_offers_and_warnings() {
+        let output = AdapterOutput {
+            offers: vec![ParsedOffer {
+                external_id: "101".to_owned(),
+                name: "Alpha VPS".to_owned(),
+                url: Url::parse("https://merchant.example/store/alpha").unwrap(),
+                stock_state: StockState::InStock,
+                stock_quantity: Some(2),
+                attributes: json!({"price_text": "$5.00 USD"}),
+            }],
+            warnings: vec!["one warning".to_owned()],
+        };
+        let text = format_test_source_result(&output);
+        assert!(text.contains("识别商品：1 个"));
+        assert!(text.contains("Alpha VPS — 有货，数量 2，价格 $5.00 USD"));
+        assert!(text.contains("警告：1 条"));
+        assert!(text.contains("未创建商家、数据源或投递"));
+    }
+
+    #[test]
+    fn admin_list_page_arguments_are_positive_integers() {
+        assert_eq!(parse_admin_page_argument(None), Some(1));
+        assert_eq!(parse_admin_page_argument(Some("2")), Some(2));
+        assert_eq!(parse_admin_page_argument(Some("0")), None);
+        assert_eq!(parse_admin_page_argument(Some("-1")), None);
+        assert_eq!(parse_admin_page_argument(Some("first")), None);
+    }
+
+    #[test]
+    fn admin_lists_paginate_and_clamp_out_of_range_pages() {
+        let merchants: Vec<_> = (1..=35)
+            .map(|id| tgmo_core::store::MerchantSummary {
+                id,
+                slug: format!("slug-{id}"),
+                name: format!("Merchant {id}"),
+                adapter_key: "whmcs".to_owned(),
+                enabled: true,
+                source_count: 1,
+            })
+            .collect();
+        let first = format_merchant_list(&merchants, 1);
+        assert!(first.contains("第 1/2 页"));
+        assert!(first.contains("#30 slug-30"));
+        assert!(!first.contains("slug-31"));
+        assert!(first.contains("下一页：/admin merchants 2"));
+        assert!(!first.contains("上一页"));
+        let second = format_merchant_list(&merchants, 2);
+        assert!(second.contains("第 2/2 页"));
+        assert!(second.contains("#31 slug-31"));
+        assert!(second.contains("#35 slug-35"));
+        assert!(!second.contains("slug-1 "));
+        assert!(second.contains("上一页：/admin merchants 1"));
+        assert!(!second.contains("下一页"));
+        assert!(format_merchant_list(&merchants, 99).contains("第 2/2 页"));
+
+        let sources: Vec<_> = (1..=25)
+            .map(|id| tgmo_core::store::SourceSummary {
+                id,
+                merchant_id: id,
+                merchant_name: format!("Merchant {id}"),
+                label: format!("label-{id}"),
+                interval_seconds: 300,
+                jitter_seconds: 30,
+                health: "healthy".to_owned(),
+                enabled: true,
+                last_attempt_at: None,
+                last_success_at: None,
+                consecutive_failures: 0,
+                last_error_kind: None,
+            })
+            .collect();
+        let source_page = format_source_health(&sources, 2);
+        assert!(source_page.contains("第 2/2 页"));
+        assert!(source_page.contains("#21 Merchant 21/label-21"));
+        assert!(!source_page.contains("#20 Merchant"));
+        assert!(source_page.contains("上一页：/admin sources 1"));
+        assert!(!source_page.contains("下一页"));
+
+        let bindings: Vec<_> = (1..=21)
+            .map(|id| tgmo_core::store::ChannelBindingSummary {
+                binding_id: id,
+                channel_chat_id: -1_000_000_000_000 - id,
+                title: format!("Channel {id}"),
+                channel_enabled: true,
+                permission_ok: true,
+                target_kind: "merchant".to_owned(),
+                target_title: format!("Merchant {id}"),
+            })
+            .collect();
+        let channel_page = format_channel_bindings(&bindings, 2);
+        assert!(channel_page.contains("第 2/2 页"));
+        assert!(channel_page.contains("#21 频道"));
+        assert!(!channel_page.contains("#20 频道"));
+        assert!(channel_page.contains("上一页：/admin channels 1"));
+        assert!(!channel_page.contains("下一页"));
+
+        assert!(format_merchant_list(&[], 1).contains("还没有商家"));
+        assert!(format_source_health(&[], 1).contains("还没有数据源"));
+        assert!(format_channel_bindings(&[], 1).contains("还没有频道绑定"));
     }
 }

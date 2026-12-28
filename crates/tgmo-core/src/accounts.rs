@@ -192,12 +192,7 @@ impl AccountsService {
             )));
         }
 
-        let mut url = Url::parse(url.trim())
-            .map_err(|err| ServiceError::InvalidInput(format!("invalid source URL: {err}")))?;
-        url.set_fragment(None);
-        validate_source_url(&url, self.allow_private_hosts)
-            .await
-            .map_err(|err| ServiceError::InvalidInput(err.to_string()))?;
+        let url = self.validated_source_url(url).await?;
 
         if self
             .store
@@ -224,6 +219,246 @@ impl AccountsService {
             .await
             .map_err(ServiceError::Internal)?;
         Ok(merchant_id)
+    }
+
+    async fn validated_source_url(&self, raw: &str) -> Result<Url, ServiceError> {
+        let mut url = Url::parse(raw.trim())
+            .map_err(|err| ServiceError::InvalidInput(format!("invalid source URL: {err}")))?;
+        url.set_fragment(None);
+        validate_source_url(&url, self.allow_private_hosts)
+            .await
+            .map_err(|err| ServiceError::InvalidInput(err.to_string()))?;
+        Ok(url)
+    }
+
+    pub async fn admin_add_source(
+        &self,
+        actor_user_id: i64,
+        merchant_slug: &str,
+        url: &str,
+        label: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64, ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        let merchant_slug = merchant_slug.trim().to_ascii_lowercase();
+        validate_slug(&merchant_slug)?;
+        let label = label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or("主商品列表");
+        if label.chars().count() > 200 {
+            return Err(ServiceError::InvalidInput(
+                "source label must be at most 200 characters".to_owned(),
+            ));
+        }
+        let url = self.validated_source_url(url).await?;
+        let merchant_id = self
+            .store
+            .merchant_id_by_slug(&merchant_slug)
+            .await
+            .map_err(ServiceError::Internal)?
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("merchant not found: {merchant_slug}"))
+            })?;
+        if self
+            .store
+            .source_url_exists(merchant_id, url.as_str())
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::AlreadyExists(
+                "source URL already exists for this merchant".to_owned(),
+            ));
+        }
+        self.store
+            .admin_add_source(
+                actor_user_id,
+                merchant_id,
+                &merchant_slug,
+                url.as_str(),
+                label,
+                &self.source_defaults,
+                now,
+            )
+            .await
+            .map_err(ServiceError::Internal)
+    }
+
+    pub async fn admin_set_source_enabled(
+        &self,
+        actor_user_id: i64,
+        source_id: i64,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if source_id <= 0 {
+            return Err(ServiceError::InvalidInput(
+                "source ID must be positive".to_owned(),
+            ));
+        }
+        let updated = self
+            .store
+            .admin_set_source_enabled(actor_user_id, source_id, enabled, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if updated.is_some() {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(format!(
+                "source not found: {source_id}"
+            )))
+        }
+    }
+
+    pub async fn admin_set_source_interval(
+        &self,
+        actor_user_id: i64,
+        source_id: i64,
+        interval_seconds: i32,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if source_id <= 0 {
+            return Err(ServiceError::InvalidInput(
+                "source ID must be positive".to_owned(),
+            ));
+        }
+        if !(1..=86_400).contains(&interval_seconds) {
+            return Err(ServiceError::InvalidInput(
+                "source interval must be between 1 and 86400 seconds".to_owned(),
+            ));
+        }
+        let updated = self
+            .store
+            .admin_set_source_interval(actor_user_id, source_id, interval_seconds, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if updated.is_some() {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(format!(
+                "source not found: {source_id}"
+            )))
+        }
+    }
+
+    pub async fn admin_set_source_url(
+        &self,
+        actor_user_id: i64,
+        source_id: i64,
+        url: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if source_id <= 0 {
+            return Err(ServiceError::InvalidInput(
+                "source ID must be positive".to_owned(),
+            ));
+        }
+        let url = self.validated_source_url(url).await?;
+        if self
+            .store
+            .source_has_active_lease(source_id, now)
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::InvalidInput(
+                "source is currently being checked; retry after its lease expires".to_owned(),
+            ));
+        }
+        if self
+            .store
+            .source_url_conflicts(source_id, url.as_str())
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::AlreadyExists(
+                "another source of this merchant already uses this URL".to_owned(),
+            ));
+        }
+        let updated = self
+            .store
+            .admin_set_source_url(actor_user_id, source_id, url.as_str(), now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if updated.is_some() {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(format!(
+                "source not found: {source_id}"
+            )))
+        }
+    }
+
+    pub async fn admin_delete_source(
+        &self,
+        actor_user_id: i64,
+        source_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        if source_id <= 0 {
+            return Err(ServiceError::InvalidInput(
+                "source ID must be positive".to_owned(),
+            ));
+        }
+        if self
+            .store
+            .source_has_active_lease(source_id, now)
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::InvalidInput(
+                "source is currently being checked; retry after its lease expires".to_owned(),
+            ));
+        }
+        let deleted = self
+            .store
+            .admin_delete_source(actor_user_id, source_id, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if deleted.is_some() {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(format!(
+                "source not found: {source_id}"
+            )))
+        }
+    }
+
+    pub async fn admin_delete_merchant(
+        &self,
+        actor_user_id: i64,
+        slug: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.ensure_admin(actor_user_id)?;
+        let slug = slug.trim().to_ascii_lowercase();
+        validate_slug(&slug)?;
+        if self
+            .store
+            .merchant_has_active_source_lease(&slug, now)
+            .await
+            .map_err(ServiceError::Internal)?
+        {
+            return Err(ServiceError::InvalidInput(
+                "a source of this merchant is currently being checked; retry after its lease expires"
+                    .to_owned(),
+            ));
+        }
+        let deleted = self
+            .store
+            .admin_delete_merchant(actor_user_id, &slug, now)
+            .await
+            .map_err(ServiceError::Internal)?;
+        if deleted.is_some() {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(format!(
+                "merchant not found: {slug}"
+            )))
+        }
     }
 
     pub async fn admin_set_merchant_enabled(

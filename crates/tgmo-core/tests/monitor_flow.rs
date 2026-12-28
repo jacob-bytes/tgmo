@@ -107,6 +107,33 @@ fn page(products: &[(&str, &str, Option<i32>)]) -> FetchedPage {
     }
 }
 
+fn page_with_price(quantity: Option<i32>, price: &str) -> FetchedPage {
+    let stock = quantity
+        .map(|quantity| {
+            format!(
+                r#"<span class="qty text-muted small">{quantity} <span>available</span></span>"#
+            )
+        })
+        .unwrap_or_default();
+    FetchedPage {
+        final_url: Url::parse(PAGE_URL).unwrap(),
+        status: 200,
+        content_type: Some("text/html; charset=utf-8".to_owned()),
+        body: format!(
+            r#"
+            <html><body>
+              <article class="tt-single-product" id="product9001">
+                <div class="tt-product-name"><h5>History VPS</h5></div>
+                <span class="price">{price}</span>
+                {stock}
+                <a href="/store/example/history-vps" class="btn-order-now">Order now</a>
+              </article>
+            </body></html>
+            "#
+        ),
+    }
+}
+
 async fn add_merchant(
     pool: &PgPool,
     config: &Config,
@@ -811,6 +838,59 @@ async fn later_blocked_failure_does_not_repeat_an_alert_sent_at_threshold(pool: 
             .unwrap();
     assert_eq!(alerts.len(), 1, "alerts: {alerts:?}");
     assert!(alerts[0].1.contains("连续失败：3 次"));
+}
+
+#[sqlx::test]
+async fn offer_history_records_stock_and_price_changes_without_duplicates(pool: PgPool) {
+    let config = test_config();
+    let t0 = now();
+    let (_, _, source_id) = add_merchant(&pool, &config, t0).await;
+    let fetcher = FakeFetcher::new(vec![
+        FakeReply::Page(page_with_price(Some(0), "$10.00 USD")),
+        FakeReply::Page(page_with_price(Some(0), "$8.00 USD")),
+        FakeReply::Page(page_with_price(Some(2), "$8.00 USD")),
+        FakeReply::Page(page_with_price(Some(2), "$8.00 USD")),
+    ]);
+    let monitor = monitor(&pool, &config, fetcher);
+    for at in [0, 61, 122, 183] {
+        monitor
+            .process_one(t0 + Duration::seconds(at))
+            .await
+            .unwrap();
+    }
+    let history: Vec<(String, Option<i32>, Option<String>)> = sqlx::query_as(
+        "SELECT h.stock_state, h.stock_quantity, h.price_text FROM offer_history h JOIN offers o ON o.id = h.offer_id WHERE o.external_id = '9001' ORDER BY h.observed_at, h.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        history,
+        vec![
+            (
+                "out_of_stock".to_owned(),
+                Some(0),
+                Some("$10.00 USD".to_owned())
+            ),
+            (
+                "out_of_stock".to_owned(),
+                Some(0),
+                Some("$8.00 USD".to_owned())
+            ),
+            ("in_stock".to_owned(), Some(2), Some("$8.00 USD".to_owned())),
+        ]
+    );
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 1, "history rows must not create duplicate events");
+    let source_health: String = sqlx::query_scalar("SELECT health FROM sources WHERE id = $1")
+        .bind(source_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(source_health, "healthy");
 }
 
 #[sqlx::test]

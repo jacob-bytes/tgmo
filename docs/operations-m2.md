@@ -53,7 +53,7 @@ sudo systemctl start tgmo-web.service  # 可选，仅启用 Mini App 时
 
 如果迁移失败，不要继续启动服务；先修复数据库连接或权限，再重新执行 `sudo systemctl restart tgmo-migrate.service`。
 
-也可以重新运行新版 Release 的 `install.sh --upgrade` 升级：它要求目标版本严格高于当前版本，在校验发布包后停止已有 TGMO 服务、替换二进制、重启迁移服务，并在成功后恢复 Bot/Worker 以及之前已启用的 Web/prune 状态；已有 `/etc/tgmo/tgmo.env` 不会被覆盖。维护者发布步骤见 [release-process.md](release-process.md)，升级前检查、版本规则、跨版本升级和回滚限制见 [升级指南](upgrading.md)。
+也可以重新运行新版 Release 的 `install.sh --upgrade` 升级：它要求目标版本严格高于当前版本，在校验发布包后自动备份数据库、旧二进制、systemd 单元和 env，再停止已有 TGMO 服务、替换二进制、重启迁移服务，并在成功后恢复 Bot/Worker 以及之前已启用的 Web/prune 状态；已有 `/etc/tgmo/tgmo.env` 不会被覆盖，迁移失败会自动恢复备份。维护者发布步骤见 [release-process.md](release-process.md)，升级前检查、版本规则、跨版本升级和回滚限制见 [升级指南](upgrading.md)。
 
 本地 Cargo 运行时使用：
 
@@ -172,18 +172,27 @@ M1 中已有的以下语义在 M2 保持不变：
 
 ```text
 /admin add_whmcs <slug> <url> <显示名称...>
+/admin source_add <slug> <url> [标签...]
+/admin source_enable <数据源ID>
+/admin source_disable <数据源ID>
+/admin source_interval <数据源ID> <秒数>
+/admin source_url <数据源ID> <URL>
+/admin source_remove <数据源ID> confirm
 /admin enable <slug>
 /admin disable <slug>
-/admin merchants
-/admin sources
-/admin channels
+/admin merchant_remove <slug> confirm
+/admin merchants [页码]
+/admin sources [页码]
+/admin status
+/admin test_source <url>
+/admin channels [页码]
 /admin bind_channel <频道数字ID> <merchant|category|offer> <目标ID>
 /admin unbind <绑定ID>
 /admin enable_channel <频道数字ID>
 /admin queue
 ```
 
-`/admin queue` 现在同时显示普通投递和 `admin_alerts` 的待发送、发送中、死信数量。
+`/admin queue` 现在同时显示普通投递和 `admin_alerts` 的待发送、发送中、死信数量。`/admin status` 汇总商家、数据源健康、队列和频道绑定；`/admin test_source <url>` 只试运行 WHMCS 解析，不写入数据库。`/admin merchants`、`/admin sources` 和 `/admin channels` 每页分别显示 30、20、20 条，可附加页码；超出末页会显示实际末页，并在有下一页时给出可直接发送的分页命令。
 
 ## 7. 测试与验证
 
@@ -196,7 +205,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 ```
 
-M2 当时 57 项测试通过，另有 1 项 ignored live smoke test。M3 和后续自检后当前共 89 项通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。与 M2 直接相关的覆盖：
+M2 当时 57 项测试通过，另有 1 项 ignored live smoke test。M3 和后续开发后当前共 100 项通过，见 [M3 实现与运行说明](operations-m3.md#9-测试与验证)。与 M2 直接相关的覆盖：
 
 - 频道验证、管理员鉴权、重复绑定、解绑；
 - 同频道多层级绑定但每事件只发一次；
@@ -231,7 +240,7 @@ cargo test -p tgmo-core live_sample_store_page_still_parses -- --ignored
 - 真实 Telegram 端到端未自动验证；尤其是频道权限验证和频道错误类型映射，需要在使用真实 Token 时手工确认。
 - 许可证尚未决定，因此仍不能公开宣称项目已采用某一许可证或开始接受外部代码贡献。
 - 管理入口仍是 Bot 命令，没有 Web 管理后台；Mini App 用户端在 M3 加入，但不能执行管理员操作，见 [operations-m3.md](operations-m3.md)。
-- 管理员只能添加初始数据源；修改源间隔、增加额外数据源、配置每管理员告警偏好等仍需后续版本或受审计的管理脚本。
+- 管理员已可管理多个数据源、启停数据源、修改间隔/URL 和带确认删除；配置每管理员告警偏好、自定义适配器参数等仍需后续版本或受审计的管理脚本。
 - 只支持普通 HTTP/HTML 适配器；Cloudflare 挑战页不会尝试绕过。
 - 不支持多租户、付费广播或多 Bot Token；扩展发送实例前必须先设计分布式全局限速和更新领取互斥。
 - Bot 的交互回复没有持久化重试队列：发送遇到网络故障或 429 时，当前回复可能丢失；429 会用于暂停该进程后续发送，但不会补发已失败的回复。补货通知和管理员告警仍走持久队列。

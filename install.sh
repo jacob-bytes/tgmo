@@ -9,17 +9,26 @@ ENV_FILE="${CONF_DIR}/tgmo.env"
 UNIT_DIR="/etc/systemd/system"
 SERVICE_USER="tgmo"
 SERVICE_GROUP="tgmo"
+BACKUP_PARENT="/var/backups/tgmo"
 
 WITH_WEB=0
 WITH_PRUNE=0
 UPGRADE=0
 VERSION=""
+WEB_PORT=""
 WORK_DIR=""
 STAGED_ENV=""
 PKG_DIR=""
 PKG_VERSION=""
 CURRENT_VERSION=""
+WEB_BIND=""
+PREVIOUS_WEB_BIND="127.0.0.1:8080"
 NEW_BIN=""
+BACKUP_PATH=""
+bot_enabled=0
+bot_active=0
+worker_enabled=0
+worker_active=0
 
 function usage() {
     cat <<'EOF'
@@ -37,6 +46,10 @@ Options:
                    --version <tag>; it must be strictly newer than the
                    installed version. Downgrades and same-version reinstalls
                    are rejected.
+  --web-port <port> Set the Mini App port on TGMO_WEB_BIND (default 8080;
+                   allowed 1024-65535). The bind address remains 127.0.0.1.
+                   On a fresh interactive install with --with-web, the port
+                   is prompted for when this option is omitted.
   --with-web       Enable and start tgmo-web.service. The Mini App HTML, JS,
                    and CSS are embedded in the tgmo binary; --with-web only
                    enables the service. HTTPS reverse proxy and BotFather
@@ -55,6 +68,10 @@ web assets or Node build are installed. tgmo-web.service listens on
 TGMO_WEB_BIND (default 127.0.0.1:8080) and is not exposed to the internet by
 this script. TGMO_ADMIN_IDS may be left empty, but /admin commands require at
 least one configured administrator.
+
+With --upgrade, the installer first verifies pg_dump/pg_restore, backs up the
+database, current binary, systemd units, and env file under
+/var/backups/tgmo, and restores them if the database migration fails.
 EOF
 }
 
@@ -69,6 +86,27 @@ function warn() {
 function die() {
     printf 'ERROR: %s\n' "$*" >&2
     exit 1
+}
+
+function validate_web_port() {
+    local port="$1"
+    [[ "$port" =~ ^[1-9][0-9]*$ ]] || return 1
+    [ "${#port}" -le 5 ] || return 1
+    [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]
+}
+
+function loopback_web_port() {
+    local bind="$1"
+    case "$bind" in
+        127.0.0.1:*) printf '%s\n' "${bind#127.0.0.1:}" ;;
+        localhost:*) printf '%s\n' "${bind#localhost:}" ;;
+        *) return 1 ;;
+    esac
+}
+
+function port_is_listening() {
+    local port="$1"
+    (exec 3<>"/dev/tcp/127.0.0.1/${port}") >/dev/null 2>&1
 }
 
 function cleanup() {
@@ -89,6 +127,11 @@ while [ "$#" -gt 0 ]; do
         --version)
             [ "$#" -ge 2 ] || die "--version requires a release tag"
             VERSION="$2"
+            shift 2
+            ;;
+        --web-port)
+            [ "$#" -ge 2 ] || die "--web-port requires a port number"
+            WEB_PORT="$2"
             shift 2
             ;;
         --upgrade)
@@ -114,6 +157,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ -n "$WEB_PORT" ]; then
+    validate_web_port "$WEB_PORT" \
+        || die "--web-port must be an integer between 1024 and 65535"
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     die "run as root (for example with sudo)"
 fi
@@ -122,6 +170,12 @@ fi
 for cmd in systemctl install tar awk getent groupadd useradd mktemp id; do
     command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
 done
+if [ "$UPGRADE" = "1" ]; then
+    for cmd in pg_dump pg_restore; do
+        command -v "$cmd" >/dev/null 2>&1 \
+            || die "--upgrade requires ${cmd} (install the PostgreSQL client tools first)"
+    done
+fi
 
 case "$(uname -m)" in
     x86_64|amd64)
@@ -362,6 +416,100 @@ function version_is_newer() {
     return 1
 }
 
+function backup_upgrade_state() {
+    local database_url="$1" timestamp unit name units=0
+    install -d -m 0700 "$BACKUP_PARENT"
+    timestamp="$(date -u '+%Y%m%dT%H%M%SZ')"
+    BACKUP_PATH="$(mktemp -d "${BACKUP_PARENT}/upgrade-${timestamp}-XXXXXX")"
+    chmod 0700 "$BACKUP_PATH"
+    install -m 0755 "$INSTALL_BIN" "${BACKUP_PATH}/tgmo"
+    install -m 0600 "$ENV_FILE" "${BACKUP_PATH}/tgmo.env"
+    printf '%s\n' "$CURRENT_VERSION" > "${BACKUP_PATH}/VERSION"
+    install -d -m 0700 "${BACKUP_PATH}/systemd"
+    for unit in "$UNIT_DIR"/tgmo-*.service "$UNIT_DIR"/tgmo-*.timer; do
+        [ -f "$unit" ] || continue
+        name="${unit##*/}"
+        install -m 0644 "$unit" "${BACKUP_PATH}/systemd/${name}"
+        units=$((units + 1))
+    done
+    [ "$units" -gt 0 ] || die "no existing TGMO systemd units found to back up"
+    pg_dump --no-password --format=custom --dbname="$database_url" \
+        --file="${BACKUP_PATH}/database.dump" \
+        || die "database backup failed; no system files were changed"
+    log "Upgrade backup created in ${BACKUP_PATH}"
+}
+
+function restore_service_state() {
+    local unit="$1" was_enabled="$2" was_active="$3"
+    if [ "$was_enabled" = "1" ]; then
+        systemctl enable "$unit" >/dev/null 2>&1 || true
+    else
+        systemctl disable "$unit" >/dev/null 2>&1 || true
+    fi
+    if [ "$was_active" = "1" ]; then
+        systemctl start "$unit" >/dev/null 2>&1 || true
+    else
+        systemctl stop "$unit" >/dev/null 2>&1 || true
+    fi
+}
+
+function restore_upgrade_state() {
+    local database_url="$1" failed=0 unit name
+    log "Restoring the pre-upgrade backup from ${BACKUP_PATH}"
+    systemctl stop tgmo-bot.service tgmo-worker.service tgmo-web.service \
+        tgmo-prune.timer tgmo-prune.service 2>/dev/null || true
+
+    if [ -f "${BACKUP_PATH}/tgmo" ]; then
+        install -m 0755 "${BACKUP_PATH}/tgmo" "$INSTALL_BIN" \
+            || { warn "could not restore the previous binary"; failed=1; }
+    else
+        warn "backup is missing the previous binary"
+        failed=1
+    fi
+    if [ -f "${BACKUP_PATH}/tgmo.env" ]; then
+        install -m 0600 "${BACKUP_PATH}/tgmo.env" "$ENV_FILE" \
+            || { warn "could not restore the previous env file"; failed=1; }
+    else
+        warn "backup is missing the previous env file"
+        failed=1
+    fi
+    if [ -d "${BACKUP_PATH}/systemd" ]; then
+        for unit in "${BACKUP_PATH}"/systemd/tgmo-*.service \
+            "${BACKUP_PATH}"/systemd/tgmo-*.timer; do
+            [ -f "$unit" ] || continue
+            name="${unit##*/}"
+            install -m 0644 "$unit" "${UNIT_DIR}/${name}" \
+                || { warn "could not restore ${name}"; failed=1; }
+        done
+    else
+        warn "backup is missing the previous systemd units"
+        failed=1
+    fi
+    systemctl daemon-reload || failed=1
+
+    if ! pg_restore --no-password --single-transaction --clean --if-exists \
+        --no-owner --no-privileges --exit-on-error --dbname="$database_url" \
+        "${BACKUP_PATH}/database.dump"; then
+        warn "database restore failed; backup remains at ${BACKUP_PATH}"
+        failed=1
+    fi
+    if [ "$failed" = "0" ]; then
+        systemctl reset-failed tgmo-migrate.service 2>/dev/null || true
+        systemctl enable tgmo-migrate.service >/dev/null 2>&1 || true
+        if ! systemctl restart tgmo-migrate.service; then
+            warn "old migration service could not restart after rollback"
+            failed=1
+        fi
+    fi
+    if [ "$failed" = "0" ]; then
+        restore_service_state tgmo-bot.service "$bot_enabled" "$bot_active"
+        restore_service_state tgmo-worker.service "$worker_enabled" "$worker_active"
+        restore_service_state tgmo-web.service "$web_enabled" "$web_active"
+        restore_service_state tgmo-prune.timer "$prune_enabled" "$prune_active"
+    fi
+    return "$failed"
+}
+
 CURRENT_VERSION=""
 if [ "$UPGRADE" = "1" ]; then
     [ -x "$INSTALL_BIN" ] \
@@ -505,9 +653,26 @@ if [ ! -f "$ENV_FILE" ]; then
         break
     done
 
+    if [ "$WITH_WEB" = "1" ] && [ -z "$WEB_PORT" ]; then
+        while :; do
+            printf 'Mini App local port (1024-65535) [8080]: ' >&2
+            IFS= read -r web_port_input < /dev/tty || die "failed to read Mini App port"
+            web_port_input="${web_port_input//[[:space:]]/}"
+            [ -n "$web_port_input" ] || web_port_input="8080"
+            if validate_web_port "$web_port_input"; then
+                WEB_PORT="$web_port_input"
+                break
+            fi
+            warn "enter a port between 1024 and 65535"
+        done
+    fi
+
     set_env_value TELEGRAM_BOT_TOKEN "$bot_token" "$STAGED_ENV"
     set_env_value TGMO_ADMIN_IDS "$admin_ids" "$STAGED_ENV"
     set_env_value DATABASE_URL "$database_url" "$STAGED_ENV"
+    if [ -n "$WEB_PORT" ]; then
+        set_env_value TGMO_WEB_BIND "127.0.0.1:${WEB_PORT}" "$STAGED_ENV"
+    fi
     mv -- "$STAGED_ENV" "$ENV_FILE"
     STAGED_ENV=""
     log "Wrote ${ENV_FILE} (mode 0600)"
@@ -518,10 +683,26 @@ else
         chown root:root "$ENV_FILE"
         chmod 0600 "$ENV_FILE"
     fi
+    PREVIOUS_WEB_BIND="$(read_env_value TGMO_WEB_BIND "$ENV_FILE" | tr -d '[:space:]')"
+    [ -n "$PREVIOUS_WEB_BIND" ] || PREVIOUS_WEB_BIND="127.0.0.1:8080"
+    if [ -n "$WEB_PORT" ]; then
+        set_env_value TGMO_WEB_BIND "127.0.0.1:${WEB_PORT}" "$ENV_FILE"
+        log "Set TGMO_WEB_BIND=127.0.0.1:${WEB_PORT} in ${ENV_FILE}"
+    fi
 fi
 
+WEB_BIND="$(read_env_value TGMO_WEB_BIND "$ENV_FILE" | tr -d '[:space:]')"
+[ -n "$WEB_BIND" ] || WEB_BIND="127.0.0.1:8080"
 validate_env_file
 
+bot_enabled=0
+systemctl is-enabled --quiet tgmo-bot.service 2>/dev/null && bot_enabled=1 || true
+bot_active=0
+systemctl is-active --quiet tgmo-bot.service 2>/dev/null && bot_active=1 || true
+worker_enabled=0
+systemctl is-enabled --quiet tgmo-worker.service 2>/dev/null && worker_enabled=1 || true
+worker_active=0
+systemctl is-active --quiet tgmo-worker.service 2>/dev/null && worker_active=1 || true
 web_enabled=0
 systemctl is-enabled --quiet tgmo-web.service 2>/dev/null && web_enabled=1 || true
 web_active=0
@@ -538,6 +719,24 @@ fi
 ENABLE_PRUNE=0
 if [ "$WITH_PRUNE" = "1" ] || [ "$prune_enabled" = "1" ] || [ "$prune_active" = "1" ]; then
     ENABLE_PRUNE=1
+fi
+
+if [ "$ENABLE_WEB" = "1" ]; then
+    web_port="$(loopback_web_port "$WEB_BIND" || true)"
+    if [ -n "$web_port" ] && validate_web_port "$web_port"; then
+        if [ "$web_active" = "1" ] && [ "$PREVIOUS_WEB_BIND" = "$WEB_BIND" ]; then
+            : # The running tgmo-web.service already owns this loopback port.
+        elif port_is_listening "$web_port"; then
+            die "Mini App port ${web_port} on 127.0.0.1 is already in use; choose another with --web-port <port> or change TGMO_WEB_BIND in ${ENV_FILE}"
+        fi
+    fi
+fi
+
+if [ "$UPGRADE" = "1" ]; then
+    backup_database_url="$(read_env_value DATABASE_URL "$ENV_FILE")"
+    [ -n "$backup_database_url" ] \
+        || die "DATABASE_URL is missing from ${ENV_FILE}; cannot back up before upgrade"
+    backup_upgrade_state "$backup_database_url"
 fi
 
 log "Creating service user and installing files"
@@ -566,6 +765,16 @@ log "Applying database migrations"
 systemctl enable tgmo-migrate.service >/dev/null
 if ! systemctl restart tgmo-migrate.service; then
     journalctl -u tgmo-migrate.service -n 50 --no-pager >&2 || true
+    if [ "$UPGRADE" = "1" ] && [ -n "$BACKUP_PATH" ]; then
+        restore_database_url="$(read_env_value DATABASE_URL "${BACKUP_PATH}/tgmo.env")"
+        [ -n "$restore_database_url" ] \
+            || restore_database_url="$(read_env_value DATABASE_URL "$ENV_FILE")"
+        if restore_upgrade_state "$restore_database_url"; then
+            die "database migration failed; restored the previous installation from ${BACKUP_PATH}"
+        else
+            die "database migration failed and automatic rollback was incomplete; inspect ${BACKUP_PATH} and service logs"
+        fi
+    fi
     die "database migration failed; fix ${ENV_FILE} or PostgreSQL, then rerun the installer"
 fi
 
@@ -591,10 +800,13 @@ fi
 log "TGMO ${PKG_VERSION:-} installed"
 printf '\n'
 printf 'Configuration: %s\n' "$ENV_FILE"
+if [ -n "$BACKUP_PATH" ]; then
+    printf 'Upgrade backup: %s\n' "$BACKUP_PATH"
+fi
 printf 'Status:  systemctl status tgmo-bot.service tgmo-worker.service\n'
 printf 'Logs:    journalctl -u tgmo-worker.service -f\n'
 if [ "$ENABLE_WEB" = "1" ]; then
-    printf 'Mini App web service is enabled on the configured TGMO_WEB_BIND; set up HTTPS reverse proxy and BotFather before use (docs/operations-m3.md).\n'
+    printf 'Mini App web service is enabled; TGMO_WEB_BIND=%s. Set up HTTPS reverse proxy and BotFather before use (docs/operations-m3.md).\n' "$WEB_BIND"
 else
     printf 'Optional Mini App: sudo systemctl enable --now tgmo-web.service\n'
 fi
